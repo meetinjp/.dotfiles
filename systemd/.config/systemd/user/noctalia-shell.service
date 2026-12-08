@@ -1,0 +1,35 @@
+[Unit]
+Description=Noctalia shell (bar, launcher, notifications, lock)
+# Started by name from niri's spawn-at-startup, after niri-session-anchor.service
+# has brought up graphical-session.target. Not `enable`d, so it only runs inside
+# a real niri session. PartOf= stops it when the graphical session ends.
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+# Give up after 5 starts in 60s. RestartSec=2 keeps restarts too far apart for
+# the default 5-in-10s limit to ever stop a crash loop. Once the limit trips the
+# unit stays failed, and keybinds or a niri config reload do not start it again.
+# Recover with:
+#   systemctl --user reset-failed noctalia-shell.service
+#   systemctl --user start noctalia-shell.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=qs -c noctalia-shell
+# Bring the bar back if Quickshell crashes (e.g. a segfault in libQt6Qml).
+# A crash while the screen is locked leaves niri locked with no lock client,
+# and the restarted shell does not re-lock by itself. Press Mod+Escape
+# (allow-when-locked): niri v26.04 should let the new shell replace the dead
+# lock (unverified), and its lock screen can then unlock. Fallback: switch to a
+# tty, run `systemctl --user restart noctalia-shell.service`, then Mod+Escape.
+Restart=on-failure
+RestartSec=2
+# The launcher spawns most apps through niri, but some paths (desktop entries
+# with quoted Exec arguments, Quickshell.execDetached) start them as children
+# of qs, inside this unit's cgroup. Kill only qs on stop/restart so a crash does
+# not take those apps down. Without lingering, the user manager stops at logout
+# and cleans up whatever is left.
+KillMode=process
+TimeoutStopSec=5
