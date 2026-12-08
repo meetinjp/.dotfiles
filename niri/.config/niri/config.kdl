@@ -2,7 +2,8 @@
 // Hardware and location preferences are kept in host.kdl.
 //
 // Shell: Noctalia (Quickshell). Provides bar + launcher + notifications +
-// lock + polkit + wallpaper + idle handling. Spawned via `qs -c noctalia-shell`.
+// lock + polkit + wallpaper + idle handling. Runs `qs -c noctalia-shell` as
+// noctalia-shell.service, which restarts it after a crash.
 // Launcher / lock / volume / brightness / media keys all use noctalia IPC.
 //
 // Live-reloads on save. Validate with: niri validate
@@ -66,7 +67,10 @@ hotkey-overlay {
 }
 
 // ─── ENVIRONMENT ─────────────────────────────────────────────────────────────
-// Only what Niri itself launches.
+// Applies to processes niri spawns. The startup spawn below also pushes these
+// to systemd via dbus-update-activation-environment, so noctalia-shell.service
+// and the apps its launcher starts see the same values. Add new variables there
+// too.
 
 environment {
     // DISPLAY intentionally unset here — xwayland-satellite picks the
@@ -167,14 +171,25 @@ switch-events {
 // wlsunset warms the display color temperature after sunset.
 // Ghostty + Brave auto-launch and land in their workspaces (rules below).
 
-// Push Wayland env into the systemd user manager + dbus activation env so
-// xdg-desktop-portal-gnome (screencast for Loom/OBS/Meet) sees WAYLAND_DISPLAY
-// and starts cleanly. niri is not launched as niri.service here, so we start
+// Push Wayland env into the dbus activation env and, via --systemd, the
+// systemd user manager, so xdg-desktop-portal-gnome (screencast for
+// Loom/OBS/Meet) sees WAYLAND_DISPLAY and starts cleanly. The other variables
+// from environment {} above are pushed too, so noctalia-shell.service matches a
+// niri-spawned process: Quickshell IPC (`qs -c noctalia-shell ipc ...`) only
+// finds instances whose QT_QPA_PLATFORM/WAYLAND_DISPLAY match the caller.
+// niri is not launched as niri.service here, so we start
 // niri-session-anchor.service (stowed to ~/.config/systemd/user/) to pull up
 // graphical-session.target — user services that bind to it then come up.
-spawn-at-startup "sh" "-c" "systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP; dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP; systemctl --user start niri-session-anchor.service; systemctl --user restart xdg-desktop-portal.service xdg-desktop-portal-gnome.service"
+// noctalia-shell.service starts last, after the portal restart, so it never
+// sees the portal go away underneath it. `timeout 10` caps how long a stuck
+// portal can hold the bar back; the restart job itself keeps running.
+// reset-failed + restart (not start): after a quick logout/login the user
+// manager is still up, and the old shell may have hit its start limit while
+// the previous compositor went away, or still hold the old WAYLAND_DISPLAY.
+// The bar needs the `systemd` dotfiles package linked as well as `niri`
+// (profiles/desktop links both): `./install.sh niri systemd`.
+spawn-at-startup "sh" "-c" "dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME GDK_BACKEND MOZ_ENABLE_WAYLAND XCURSOR_SIZE XCURSOR_THEME NIXOS_OZONE_WL ELECTRON_OZONE_PLATFORM_HINT; systemctl --user start niri-session-anchor.service; timeout 10 systemctl --user restart xdg-desktop-portal.service xdg-desktop-portal-gnome.service; systemctl --user reset-failed noctalia-shell.service; systemctl --user restart noctalia-shell.service"
 
-spawn-at-startup "qs" "-c" "noctalia-shell"
 spawn-at-startup "kanshi"
 spawn-at-startup "xwayland-satellite"
 
