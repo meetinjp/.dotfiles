@@ -155,6 +155,9 @@ def accounts(plan, work):
     subprocess.run([release / 'takt', 'panel', 'install', 'desktop'], check=True,
                    env={'HOME': str(home), 'PATH': os.environ['PATH']})
     panel = home / '.config/herdr-app/mods/takt'
+    # Keep Fleet available in standalone panes without polling it in the sidebar.
+    subprocess.run(['patch', '--batch', '--forward', '-F0', '-p1', '-i', HERE / 'takt-sidebar.patch'],
+                   cwd=panel, check=True)
     for path in panel.iterdir():
         plan.add(CONFIG / 'mods/takt' / path.name, path)
 
