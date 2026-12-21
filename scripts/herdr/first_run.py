@@ -82,7 +82,7 @@ def project_sidebar():
     if manifest.get('cloned_from', {}).get('name') != 'sheet-side':
         raise ValueError(f'Preserved unrelated mod: {panel}')
     app('check', CONFIG / 'mods/finish-task')
-    for name in ('project-side.patch', 'finish-menu.patch'):
+    for name in ('project-side.patch', 'finish-menu.patch', 'space-colors.patch'):
         patch = ['patch', '-s', '-F0', '-p1', '-i', Path(__file__).with_name(name)]
         applied = subprocess.run([*patch, '--dry-run', '--force', '--reverse'], cwd=panel, capture_output=True)
         if applied.returncode:

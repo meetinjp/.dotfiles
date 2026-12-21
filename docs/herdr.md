@@ -52,6 +52,9 @@ To update an existing `main-accounts` sidebar, link the mods and run
 `python3 -c 'from scripts.herdr.first_run import project_sidebar; project_sidebar()'`
 from the repository root with Herdr running.
 
+Right-click a project space and choose **Color** to pick from 18 swatches.
+Existing colors stay assigned. The sidebar gives new spaces a least-used color.
+
 ## Start a task
 
 1. In `main-accounts`, click **+** beside **Spaces** or press `Ctrl+Shift+N`.

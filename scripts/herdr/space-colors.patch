@@ -1,0 +1,36 @@
+--- a/spaces.js
++++ b/spaces.js
+@@ -63,4 +63,8 @@
+   ["ansi6", "Cyan"], ["ansi3", "Yellow"], ["ansi4", "Blue"],
+   ["ansi5", "Magenta"], ["ansi2", "Green"], ["ansi1", "Red"],
++  ["#ff674d", "Vermilion"], ["#ff993d", "Orange"], ["#facc15", "Gold"],
++  ["#b6e347", "Lime"], ["#36cd88", "Emerald"], ["#38e0cf", "Turquoise"],
++  ["#38bdf8", "Sky"], ["#597eff", "Royal blue"], ["#a475ff", "Violet"],
++  ["#f266ca", "Fuchsia"], ["#ff5685", "Rose"], ["#a1a1aa", "Gray"],
+ ];
+ export const DEFAULT_COLOR = PALETTE[0][0];
+@@ -352,3 +356,3 @@
+   menu(w) {
+-    openOverlay({ mod: "project-side", kind: "popup", width: 216, height: 260, props: { menu: "space", space: w.id } });
++    openOverlay({ mod: "project-side", kind: "popup", width: 216, height: 336, props: { menu: "space", space: w.id } });
+   }
+--- a/menus.js
++++ b/menus.js
+@@ -151,4 +151,7 @@
+           if (this.colors) { this.colors = false; this.colorAt = -1; }
+           else closeOverlay(props().overlay);
++        } else if (this.colors && this.colorAt >= 0 && (e.key === "up" || e.key === "down")) {
++          const step = e.key === "down" ? 6 : -6;
++          this.colorAt = (this.colorAt + step + PALETTE.length) % PALETTE.length;
+         } else if (e.key === "up" || e.key === "down") {
+           this.colorAt = -1;
+@@ -183,3 +186,3 @@
+         if (!color || !this.colors) return [row];
+-        return [row, h_flex().h(33).px(6).gap(3).items_center().children(PALETTE.map(([token, name], j) =>
++        return [row, h_flex().flex_none().flex_wrap().px(6).py(3).gap(3).children(PALETTE.map(([token, name], j) =>
+           h_flex().id(`swatch-${token}`).size(28).items_center().justify_center().rounded(5)
+@@ -189,3 +192,3 @@
+             .child(h_flex().size(16).items_center().justify_center().rounded(4).bg(markFill(t, token))
+-              .when(token === selected, el => el.child(icon("check", 11).text_color(t.chrome))))))];
++              .when(token === selected, el => el.child(icon("check", 11).text_color(token.startsWith("#") ? "#1b1b1b" : t.chrome))))))];
+       }));
