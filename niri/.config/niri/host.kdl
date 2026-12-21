@@ -31,6 +31,6 @@ input {
         accel-profile "flat"
     }
 
-    warp-mouse-to-focus
+    // Leave warp-mouse-to-focus off so workspace clicks keep the pointer on the bar.
     // focus-follows-mouse deliberately off — keyboard-driven focus only.
 }
