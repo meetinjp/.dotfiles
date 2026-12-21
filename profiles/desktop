@@ -1,5 +1,6 @@
 # Review the laptop settings in niri and kanshi before applying this profile.
 ghostty
+herdr
 nvim
 prettier
 ripgrep

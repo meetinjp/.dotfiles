@@ -187,7 +187,7 @@ def main():
     unknown = set(packages) - available
     if unknown:
         parser.error('unknown packages: ' + ', '.join(sorted(unknown)))
-    if sys.platform != 'linux' and set(packages) & {'bin', 'niri', 'kanshi', 'systemd'}:
+    if sys.platform != 'linux' and set(packages) & {'bin', 'herdr', 'niri', 'kanshi', 'systemd'}:
         parser.error('the desktop packages require Linux')
     if 'nvim' in packages and not (ROOT / 'nvim/.config/nvim/init.lua').is_file():
         raise ValueError('Initialize Neovim first: git submodule update --init nvim/.config/nvim')

@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "types": [],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmitOnError": true,
+    "outDir": "../../herdr/.config/herdr-app/mods/new-task"
+  },
+  "files": ["main.ts"],
+  "include": ["gpui-kit.d.ts"]
+}

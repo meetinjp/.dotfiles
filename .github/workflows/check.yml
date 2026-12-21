@@ -17,6 +17,10 @@ jobs:
           python-version: '3.12'
       - name: Install check dependencies
         run: sudo apt-get update && sudo apt-get install -y stow shellcheck zsh unzip
+      - name: Install the compiler for the Herdr build comparison
+        run: |
+          npm install --prefix "$RUNNER_TEMP/herdr-tools" --ignore-scripts --no-save typescript@6.0.3
+          echo "$RUNNER_TEMP/herdr-tools/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Install the pinned rclone used by integration tests
         shell: bash
         run: |

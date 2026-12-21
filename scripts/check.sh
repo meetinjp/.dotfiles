@@ -37,5 +37,10 @@ else
 	echo "niri unavailable; compositor validation skipped."
 fi
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+if command -v node >/dev/null 2>&1 || [[ -n "${CI:-}" ]]; then
+	node tests/herdr.test.mjs
+else
+	echo "Node.js unavailable; Herdr tests skipped."
+fi
 git diff --check
 git diff --cached --check

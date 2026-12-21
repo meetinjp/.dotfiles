@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "New Task",
+  "overlay": { "kind": "window", "width": 580 },
+  "palette": [
+    { "title": "New Task", "command": "mod.open", "args": { "name": "new-task" }, "words": "worktree branch codex claude trello" }
+  ]
+}
