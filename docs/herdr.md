@@ -52,6 +52,14 @@ To update an existing `main-accounts` sidebar, link the mods and run
 `python3 -c 'from scripts.herdr.first_run import project_sidebar; project_sidebar()'`
 from the repository root with Herdr running.
 
+The expanded sidebar groups local projects by folder. **Work** covers
+`~/work`, **Personal** covers `~/personal`, and **Other** holds the rest.
+Tasks and their worktree menu actions stay tied to the original checkout.
+Branch labels follow the terminal and show the repository when you switch projects.
+Click a heading to collapse or expand it. Herdr remembers each choice.
+Drag to reorder within a group. The compact sidebar and keyboard shortcuts
+keep Herdr's underlying space order. The Agents list stays global.
+
 Right-click a project space and choose **Color** to pick from 18 swatches.
 Existing colors stay assigned. The sidebar gives new spaces a least-used color.
 
@@ -94,6 +102,8 @@ The helper runs `git branch -d` only when the task tip is already in the primary
 checkout's current local `main` or `master`. Git can still refuse deletion.
 Squash merges and stale local branches can leave the task branch in place.
 Remote branches stay untouched. Choose **Remove worktree** to keep the branch.
+If the first terminal has left the task checkout, return to that checkout
+and reopen the menu before removing it.
 For a detached worktree, **Finish task** keeps all branches and requires the
 commit to be on the primary checkout's current local `main` or `master`.
 

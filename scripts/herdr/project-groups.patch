@@ -1,0 +1,178 @@
+--- a/spaces.js
++++ b/spaces.js
+@@ -7,2 +7,3 @@
+ import { v_flex, h_flex } from "gpui-base";
++import { home } from "herdr";
+ import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+@@ -28,3 +29,6 @@
+     const cwd = cwdBySpace.get(s.id) ?? s.folder;
+-    return { machine, cwd, key: JSON.stringify([machine, cwd]) };
++    const key = JSON.stringify([machine, cwd]);
++    // Group local tasks by their original checkout. Branch labels still follow the terminal.
++    const projectKey = !machine && s.folder && s.folder !== cwd ? JSON.stringify([null, s.folder]) : key;
++    return { machine, cwd, key, projectKey };
+   });
+@@ -163,3 +167,6 @@
+     const placeByKey = new Map();
+-    for (const loc of locations) if (loc.cwd) placeByKey.set(loc.key, loc.machine);
++    for (const loc of locations) {
++      if (loc.cwd) placeByKey.set(loc.key, loc.machine);
++      if (loc.projectKey !== loc.key) placeByKey.set(loc.projectKey, loc.machine);
++    }
+     const keys = new Set(placeByKey.keys());
+@@ -304,3 +311,3 @@
+       const [r, common] = await both(
+-        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
++        exec("git", ["rev-parse", "--path-format=absolute", "--git-dir"], { cwd, on }),
+         exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+@@ -316,3 +323,3 @@
+       // The repo's own .git folder names it; a worktree's top differs from it.
+-      const top = r.stdout.replace(/\n$/, ""), repo = common.stdout.replace(/\n$/, "");
++      const gitDir = r.stdout.replace(/\n$/, ""), repo = common.stdout.replace(/\n$/, "");
+       const [branch, counts] = await both(
+@@ -323,3 +330,3 @@
+       const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
+-      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
++      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== gitDir };
+       this.git[key] = info;
+@@ -369,6 +376,6 @@
+     const list = sp.map((w, i) => {
+-      const key = locations[i].key;
+-      if (!this.shown.has(w.id) && (key in this.git || now - (this.born[w.id] ??= now) > 1500))
++      const { key, projectKey } = locations[i];
++      if (!this.shown.has(w.id) && (projectKey in this.git || now - (this.born[w.id] ??= now) > 1500))
+         this.shown.add(w.id);
+-      return { w, i, g: this.git[key] ?? null };
++      return { w, i, g: this.git[projectKey] ?? null, liveGit: this.git[key] ?? null };
+     });
+@@ -389,3 +396,3 @@
+       placed.add(r.g.repo);
+-      for (const k of worktrees.get(r.g.repo) ?? []) out.push(k);
++      for (const k of worktrees.get(r.g.repo) ?? []) out.push({ ...k, parentFolder: r.w.folder });
+     }
+@@ -417,5 +424,44 @@
+     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
+-    const draw = r => {
+-      const fill = markFill(t, colors[r.w.id]);
+-      return collapsed ? this.compact(r, t, fill) : this.row(r, t, fill, fromIndex, sp);
++    const drawRows = (mine, offset) => {
++      const items = [];
++      const append = members => {
++        // Only accept drags from the same section.
++        const peers = members.map(r => r.w);
++        for (const r of members) {
++          if (r.w.active) this.activeAt = offset + items.length;
++          const fill = markFill(t, colors[r.w.id]);
++          items.push(collapsed ? this.compact(r, t, fill) : this.row(r, t, fill, fromIndex, peers));
++        }
++      };
++      if (collapsed || mine[0]?.w.machine) {
++        append(mine);
++        return items;
++      }
++
++      const root = home();
++      const groups = { Work: [], Personal: [], Other: [] };
++      for (const r of mine) {
++        // Without an open parent, a linked checkout still knows its common Git directory.
++        const path = r.parentFolder ?? (r.g?.linked ? JSON.parse(r.g.repo)[1] : r.w.folder);
++        const folder = path + "/";
++        const group = folder.startsWith(root + "/work/") ? "Work"
++          : folder.startsWith(root + "/personal/") ? "Personal" : "Other";
++        groups[group].push(r);
++      }
++      for (const [name, members] of Object.entries(groups)) {
++        if (!members.length) continue;
++        const key = "projects.folded." + name;
++        const folded = localStorage.getItem(key) === "true";
++        const selected = folded && members.some(r => r.w.active);
++        if (selected) this.activeAt = offset + items.length;
++        items.push(h_flex().id("projects-" + name).h(26).flex_none().px(8).gap(7).items_center().rounded(6)
++          .text_size(12).font_semibold().text_color(selected ? t.foreground : t.muted)
++          .when(selected, el => el.bg(t.selected))
++          .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
++          .on_click((_e, cx) => { this.save(key, !folded); cx.notify(); })
++          .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none())
++          .child(name));
++        if (!folded) append(members);
++      }
++      return items;
+     };
+@@ -434,4 +480,3 @@
+       if (loading(null) && !rows.length) return [loadingRow(null)];
+-      this.activeAt = rows.findIndex(r => r.w.active);
+-      return rows.map(draw);
++      return drawRows(rows, 0);
+     }
+@@ -492,5 +537,5 @@
+             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
+-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
+-      const first = folded ? -1 : mine.findIndex(r => r.w.active);
+-      if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
++      const items = [cell(head), ...guidance];
++      if (!folded) items.push(...(mine.length ? drawRows(mine, before + items.length)
++        : [loading(m) ? loadingRow(m) : cell(empty)]));
+       before += items.length;
+@@ -530,2 +575,2 @@
+-  row({ w, i, g, tree }, t, fill, fromIndex, sp) {
++  row({ w, i, g, liveGit, tree }, t, fill, fromIndex, sp) {
+     const on = w.active;
+@@ -536,3 +581,3 @@
+       .id(`space-${w.id}`)
+-      .px(8)
++      .pl(w.machine ? 8 : 20).pr(8)
+       .h(tree ? 28 : 30)
+@@ -584,2 +629,2 @@
+-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
++          .child(liveGit ? this.gitTail(liveGit, tree && liveGit.repo === g?.repo, w.name, t) : div().flex_1()),
+       );
+--- a/menus.js
++++ b/menus.js
+@@ -2,3 +2,4 @@
+ import { h_flex, v_flex, ScrollHandle } from "gpui-base";
++import { notify } from "herdr";
+ import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
+ import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
+@@ -71,4 +72,6 @@
+     const space = spaces().find(s => s.id === options.space);
+-    const cwd = space && place(space, panes());
++    // Pin local worktree actions to the selected space, even after a terminal changes directory.
++    const cwd = space?.machine ? place(space, panes()) : space?.folder;
+     if (!cwd) return;
++    if (!space.machine) this.folder = cwd;
+     cx.spawn(async cx => {
+@@ -76,8 +79,15 @@
+         const on = space.machine;
+-        const [top, common] = await Promise.all([
+-          exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
++        const [gitDir, common] = await Promise.all([
++          exec("git", ["rev-parse", "--path-format=absolute", "--git-dir"], { cwd, on }),
+           exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+         ]);
+-        if (top.code === 0 && common.code === 0) {
+-          this.git = common.stdout.replace(/\n$/, "") === `${top.stdout.replace(/\n$/, "")}/.git` ? "main" : "linked";
++        if (gitDir.code === 0 && common.code === 0) {
++          // The native removal prompt takes its title from the first terminal's live folder.
++          if (!on && common.stdout !== gitDir.stdout) {
++            const live = place(space, panes());
++            const current = live === cwd ? gitDir
++              : await exec("git", ["rev-parse", "--path-format=absolute", "--git-dir"], { cwd: live });
++            if (current.code === 0 && current.stdout === gitDir.stdout) this.removeFrom = live;
++          }
++          this.git = common.stdout === gitDir.stdout ? "main" : "linked";
+           cx.notify();
+@@ -118,7 +128,13 @@
+     const worktree = (label, action) => ({ label, icon: "git-branch", action: () => {
+       closeOverlay(props().overlay);
++      if (action === "remove" && this.folder) {
++        const space = spaces().find(s => s.id === id);
++        if (!space || space.folder !== this.folder || place(space, panes()) !== this.removeFrom) {
++          return notify({ title: "Removal blocked", body: "Return to " + this.folder + " and reopen the menu.", level: "warning" });
++        }
++      }
+       openOverlay({ mod: "worktree", kind: "dialog",
+         ...(action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }),
+-        props: { space: id, action } });
++        props: { space: id, action, folder: this.folder } });
+     } });
+     return [
