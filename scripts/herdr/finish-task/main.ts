@@ -4,9 +4,29 @@ import { h_flex, v_flex } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, notify, panes, props, run, spaces, terminals, theme } from "herdr";
 
 type Plan = {
-	token: string; branch: string; base: string | null; count: number; examples: string[];
+	token: string; branch: string | null; head: string; base: string | null;
+	count: number; dependencies: number; builds: number; truncated: boolean; examples: string[];
 };
 type Target = ReturnType<typeof target>;
+
+function ignoredPreview({ count, dependencies, builds, truncated, examples }: Plan, t: Record<string, Color>) {
+	const other = count - dependencies - builds;
+	const format = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+	const groups = [
+		dependencies && format(dependencies) + " in node_modules",
+		builds && format(builds) + " in dist",
+		other && format(other) + (dependencies || builds ? " other" : "") + (other === 1 ? " file" : " files"),
+	].filter(Boolean);
+	const hint = truncated ? " Showing " + examples.length + " examples."
+		: examples.length > 4 ? " Scroll to review." : "";
+	return v_flex().flex_1().min_h(0).pt(4).gap(6)
+		.child(div().font_medium().child("Ignored files · " + groups.join(" · ")))
+		.child(div().text_size(12).child("Back up any files you need. Git cannot restore ignored files." + hint))
+		.when(!!examples.length, el => el.child(v_flex().id("ignored").h(80).px(10).rounded(6).bg(t.raised)
+			.overflow_y_scrollbar().mode("always")
+			.children(examples.map(name => div().flex_none().h(20).line_height("20px")
+				.text_size(12).truncate().text_ellipsis_middle().child(name).tooltip(name)))));
+}
 
 function target(id: string) {
 	const space = spaces().find(s => s.id === id);
@@ -123,27 +143,29 @@ export default class FinishTask extends View {
 				.text_color(id === "finish" ? t.solid_foreground : t.foreground).child(label)
 				.when(!enabled, el => el.opacity(0.5))
 				.when(enabled, el => el.cursor_pointer().hover(s => s.opacity(0.85)).on_click((_, cx) => action(cx)));
-		return v_flex().size_full().p(20).gap(10).text_size(13).text_color(t.foreground).bg(t.popover)
+		return v_flex().size_full().p(20).gap(6).text_size(13).text_color(t.foreground).bg(t.popover)
 			.track_focus(this.focus).on_key_down((e, cx) => {
 				if (e.key === "escape") { cx.stop_propagation(); close(); }
 			})
 			.child(div().text_size(18).font_medium().child(this.warning ? "Cleanup needs attention" : "Finish task?"))
-			.child(div().font_medium().child(plan?.branch ?? (this.error ? "Cleanup blocked" : "Checking worktree…")))
-			.when(!!this.selected, el => el.child(div().text_size(12).text_color(t.muted).truncate()
+			.child(div().font_medium().child(plan ? plan.branch ?? "Detached commit " + plan.head.slice(0, 8)
+				: this.error ? "Cleanup blocked" : "Checking worktree…"))
+			.when(!!this.selected, el => el.child(div().text_size(12).line_height("20px").h(20).flex_none()
+				.text_color(t.muted).truncate().text_ellipsis_middle()
 				.child(this.selected!.folder).tooltip(this.selected!.folder)))
-			.when(!!plan && !details, el => el
-				.child(div().child("Stop agents and servers first. This closes all tabs and removes the worktree."))
-				.child(div().child(plan?.base ? "Delete local branch only if merged into " + plan.base + " and Git allows it."
-					: "Keep local branch."))
-				.when(!!plan?.count, el => el
-					.child(div().text_color(t.blocked).child("Ignored files (" + plan!.count + ") will be lost. Save any secrets and exports first."))
-					.children(plan!.examples.map(name => div().text_size(12).truncate().child(name).tooltip(name)))
-					.child(h_flex().child(button("ack", (this.ack ? "☑ " : "☐ ") + "Delete all ignored files", cx => {
-						this.ack = !this.ack;
-						cx.notify();
-					}, !this.busy)))))
 			.child(details ? div().flex_1().min_h(0).overflow_y_scrollbar()
-				.text_color(this.warning ? t.working : t.blocked).child(details) : div().flex_1())
+				.text_color(this.warning ? t.working : t.blocked).child(details)
+				: !plan ? div().flex_1() : v_flex().flex_1().min_h(0).gap(6)
+					.child(div().child("Stop agents and servers first. This closes task tabs and removes this worktree."))
+					.child(div().child(!plan.branch ? "Already on " + plan.base + ". Keep all branches."
+						: plan.base ? "Delete local branch only if merged into " + plan.base + " and Git allows it."
+						: "Keep local branch."))
+					.when(!!plan.count, el => el
+						.child(ignoredPreview(plan, t))
+						.child(h_flex().flex_none().child(button("ack", (this.ack ? "☑ " : "☐ ") + "Delete all ignored files in this worktree", cx => {
+							this.ack = !this.ack;
+							cx.notify();
+						}, !this.busy)))))
 			.child(h_flex().gap(8).justify_end()
 				.when(!!details, el => el.child(button("copy", "Copy details", cx => cx.write_to_clipboard(details), true)))
 				.child(button("cancel", details ? "Close" : "Cancel", close, !this.busy))

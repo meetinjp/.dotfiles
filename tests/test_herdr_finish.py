@@ -79,6 +79,26 @@ class FinishTests(unittest.TestCase):
         self.finish(plan)
         self.assertEqual(self.git(self.primary, 'rev-parse', 'fix/login'), plan['head'])
 
+    def test_detached_head_on_main_removes_only_the_worktree(self):
+        attached = self.plan()
+        self.git(self.folder, 'switch', '--detach')
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            self.finish(attached, action='prepare')
+        plan = self.plan()
+        self.assertIsNone(plan['branch'])
+        self.assertEqual(plan['base'], 'main')
+        self.assertIsNone(self.finish(plan, action='prepare'))
+        self.assertIn('Kept all branches', self.finish(plan))
+        self.assertFalse(self.folder.exists())
+        self.assertEqual(self.git(self.primary, 'rev-parse', 'fix/login'), plan['head'])
+
+    def test_detached_commit_outside_main_is_preserved(self):
+        self.git(self.folder, 'switch', '--detach')
+        self.git(self.folder, 'commit', '--allow-empty', '-m', 'only here')
+        with self.assertRaisesRegex(ValueError, 'Detached commit .*branch'):
+            self.plan()
+        self.assertTrue(self.folder.exists())
+
     def test_branch_in_use_elsewhere_survives_removal(self):
         other = self.root / 'other'
         self.git(self.primary, 'worktree', 'add', '--force', str(other), 'fix/login')
@@ -223,6 +243,43 @@ class FinishTests(unittest.TestCase):
             self.finish(plan, ack=True)
         self.finish(self.plan(), ack=True)
         self.assertFalse(self.folder.exists())
+
+    def test_ignored_groups_keep_acknowledgement_and_show_other_files(self):
+        (self.folder / 'node_modules/dist').mkdir(parents=True)
+        dep = self.folder / 'node_modules/dist/dependency.js'
+        dep.touch()
+        plan = self.plan()
+        self.assertEqual((plan['count'], plan['dependencies'], plan['builds']), (1, 1, 0))
+        with self.assertRaisesRegex(ValueError, 'ignored files'):
+            self.finish(plan)
+        dep.write_text('changed')
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            self.finish(plan, ack=True)
+        (self.folder / 'exports/dist').mkdir(parents=True)
+        (self.folder / 'exports/dist/app.js').touch()
+        for i in range(6):
+            (self.folder / f'exports/{i}.sqlite').touch()
+        (self.folder / '.env').touch()
+        plan = self.plan()
+        self.assertEqual((plan['count'], plan['dependencies'], plan['builds']), (9, 1, 1))
+        self.assertEqual(plan['examples'], ['.env', *(f'exports/{i}.sqlite' for i in range(6))])
+
+    def test_grouped_secrets_and_exports_take_priority_without_double_counting(self):
+        (self.folder / 'exports/dist').mkdir(parents=True)
+        (self.folder / 'node_modules').mkdir()
+        important = ['exports/dist/.env.local', 'exports/dist/backup.SQL', 'node_modules/data.sqlite']
+        for name in important:
+            (self.folder / name).touch()
+        for i in range(47):
+            (self.folder / f'exports/{i}.txt').touch()
+        plan = self.plan()
+        self.assertEqual((plan['count'], plan['dependencies'], plan['builds']), (50, 1, 2))
+        self.assertFalse(plan['truncated'])
+        (self.folder / 'exports/extra.txt').touch()
+        plan = self.plan()
+        self.assertTrue(plan['truncated'])
+        self.assertEqual(len(plan['examples']), 50)
+        self.assertEqual(plan['examples'][:3], important)
 
     def test_replaced_checkout_and_changed_commit_block_cleanup(self):
         plan = self.plan()

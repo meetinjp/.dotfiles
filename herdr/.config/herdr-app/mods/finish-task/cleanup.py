@@ -87,27 +87,41 @@ def ignored_files(folder):
     names = git(folder, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z')
     digest = hashlib.sha256()
     examples = []
-    count = 0
+    count = dependencies = builds = candidates = 0
     for name in names.split('\0'):
         if not name:
             continue
         count += 1
         path = Path(name)
         digest.update(os.fsencode(name) + b'\0' + str(identity(folder / path)).encode())
-        if 'node_modules' not in path.parts:
-            rank = 0 if path.name.startswith('.env') else 1 if path.suffix in (
-                '.zip', '.sql', '.sqlite', '.csv', '.dump', '.db') else 2
-            examples = sorted([*examples, (rank, name)])[:4]
-    return digest.hexdigest(), count, [name for _, name in examples]
+        rank = 0 if path.name.startswith('.env') else 1 if path.suffix.lower() in (
+            '.zip', '.sql', '.sqlite', '.csv', '.dump', '.db') else 2
+        if 'node_modules' in path.parts[:-1]:
+            dependencies += 1
+            if rank == 2:
+                continue
+        elif 'dist' in path.parts[:-1]:
+            builds += 1
+            if rank == 2:
+                continue
+        candidates += 1
+        examples = sorted([*examples, (rank, name)])[:50]
+    return digest.hexdigest(), dict(count=count, dependencies=dependencies, builds=builds,
+                                    truncated=candidates > len(examples),
+                                    examples=[name for _, name in examples])
 
 
 def merged_base(primary, branch, head):
     # branch -d alone may accept a pushed task that never reached main.
     base = git(primary, 'branch', '--show-current')
-    ref = 'refs/heads/' + branch
-    if base not in ('main', 'master') or git(primary, 'rev-parse', '--verify', ref) != head:
+    if base not in ('main', 'master'):
         return None
     if git(primary, 'rev-list', '--max-count=1', head, '--not', 'refs/heads/' + base):
+        return None
+    if branch is None:
+        return base
+    ref = 'refs/heads/' + branch
+    if git(primary, 'rev-parse', '--verify', ref) != head:
         return None
     dependencies = git(primary, 'for-each-ref', '--format=%(symref)%00%(upstream)')
     if any(ref in row.split('\0') for row in dependencies.split('\n')):
@@ -127,14 +141,18 @@ def inspect(folder, root):
     common = git(folder, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     if str(primary) == common and git(primary, 'config', '--default', '', '--get', 'core.worktree'):
         primary = Path(git(primary, 'rev-parse', '--show-toplevel'))
-    ref = git(folder, 'symbolic-ref', '--no-recurse', 'HEAD')
-    branch = ref.removeprefix('refs/heads/')
+    branch = None
+    if 'detached' not in entry:
+        ref = git(folder, 'symbolic-ref', '--no-recurse', 'HEAD')
+        if not ref.startswith('refs/heads/') or 'branch ' + ref not in entry:
+            raise ValueError('Expected a local task branch.')
+        branch = ref.removeprefix('refs/heads/')
+    task = branch or folder.name
     head = git(folder, 'rev-parse', '--verify', 'HEAD')
     admin = Path(git(folder, 'rev-parse', '--absolute-git-dir'))
-    if (not ref.startswith('refs/heads/')
-            or not re.fullmatch(r'(?:task|fix|feat|docs|test|research|refactor|chore)[/-][a-zA-Z0-9._-]+', branch)
-            or folder != root / project_name(primary) / branch.replace('/', '-')
-            or 'branch ' + ref not in entry or 'HEAD ' + head not in entry
+    if (not re.fullmatch(r'(?:task|fix|feat|docs|test|research|refactor|chore)[/-][a-zA-Z0-9._-]+', task)
+            or folder != root / project_name(primary) / task.replace('/', '-')
+            or 'HEAD ' + head not in entry
             or git(folder, 'rev-parse', '--show-toplevel') != str(folder)
             or git(primary, 'rev-parse', '--path-format=absolute', '--git-common-dir') != common
             or (folder / '.git').is_symlink() or (admin / 'gitdir').read_bytes().rstrip(b'\r\n') != os.fsencode(folder / '.git')):
@@ -149,12 +167,15 @@ def inspect(folder, root):
         if not parent.stat().st_mode & 0o222 or not os.access(parent, os.W_OK | os.X_OK):
             raise ValueError(f'Cannot remove the worktree because {parent} is read-only.')
     check_files(folder)
-    digest, count, examples = ignored_files(folder)
+    digest, ignored = ignored_files(folder)
     base = merged_base(primary, branch, head)
+    if branch is None and not base:
+        raise ValueError(f'Detached commit {head[:8]} is not confirmed on main or master. '
+                         'Create a branch here to keep your work before removing this worktree.')
     stamp = [str(primary), str(folder), identity(folder), str(admin), identity(folder / '.git'),
              branch, head, base, digest]
     token = hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
-    return dict(token=token, primary=str(primary), branch=branch, head=head, base=base, count=count, examples=examples)
+    return dict(token=token, primary=str(primary), branch=branch, head=head, base=base, **ignored)
 
 
 def finish(folder, root, request):
@@ -170,6 +191,8 @@ def finish(folder, root, request):
 
     primary, branch = Path(plan['primary']), plan['branch']
     git(primary, 'worktree', 'remove', '--', str(folder))
+    if branch is None:
+        return 'Removed detached worktree. Kept all branches.'
     try:
         if plan['base'] and merged_base(primary, branch, plan['head']) == plan['base']:
             # Git can delete the ref but fail to clear its tracking settings.

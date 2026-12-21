@@ -69,9 +69,11 @@ reports the shell itself in the foreground.
 1. Save your changes and stop agents, servers and other writers. Check **Monitor**
    for background processes. Keep the worktree and branch idle during cleanup.
 2. Right-click the task in the project sidebar and choose **Finish task**.
-   Verify the folder and branch. Back up any ignored files you need, including
-   secrets and exports. **Delete all ignored files** covers every ignored file,
-   even when the dialog lists only a few examples.
+   Verify the folder and branch or detached commit. The dialog counts files in
+   `node_modules` and `dist` separately. It lists up to 50 ignored paths,
+   prioritizing `.env*` files, databases and exports even inside those folders.
+   Back up any secrets, exports or other files you need. **Delete all ignored
+   files in this worktree** includes every group, even files omitted from the list.
 3. Click **Finish task**. Herdr closes the space and its tabs. The helper checks
    the worktree again and runs `git worktree remove` without forcing removal.
 
@@ -84,6 +86,8 @@ The helper runs `git branch -d` only when the task tip is already in the primary
 checkout's current local `main` or `master`. Git can still refuse deletion.
 Squash merges and stale local branches can leave the task branch in place.
 Remote branches stay untouched. Choose **Remove worktree** to keep the branch.
+For a detached worktree, **Finish task** keeps all branches and requires the
+commit to be on the primary checkout's current local `main` or `master`.
 
 ## Monitor sessions
 
