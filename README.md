@@ -62,6 +62,21 @@ Existing hardware drivers, display managers, and power policy remain OS-owned.
 
 ### Herdr Desktop
 
+For a fresh Linux x86_64 workstation, run `./scripts/herdr/provision.py` as your
+desktop user. Requires Python 3.11+, Bash, Git, GNU Stow, curl and tar. This
+explicit installer verifies SHA-256 for Herdr Desktop 0.1.21 and Core 0.1.23,
+installs under `~/.local`, links the mod and adds a desktop menu entry. Keep
+the checkout in place. Install and sign in to your preferred agent separately.
+Existing settings and unrelated keybindings stay intact. The original manual
+launcher is backed up as `herdr-start.pre-dotfiles` if migrated. Conflicting
+files stop provisioning. Use the default Herdr config directory.
+
+Open **Herdr** from the desktop menu or run `~/.local/bin/herdr-start`.
+On first launch the helper binds `Ctrl+Shift+A` after Herdr generates its
+keymap. New installations start with the Changes panel available, telemetry
+and sounds disabled. If setup fails, inspect `~/.config/herdr-app/dotfiles.log`
+and reopen the app to retry. Linking alone skips provisioning.
+
 The `herdr` package links the New Task window for an existing Herdr Desktop
 installation. Open the command palette with `Ctrl+Shift+P` and select **New Task**.
 Choose a local repository and Claude Code or Codex. Describe the task, paste a

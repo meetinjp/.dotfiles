@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Install the pinned Herdr desktop workflow for the current Linux user."""
+
+import argparse
+import filecmp
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+INSTALL = HERE.parents[1] / 'install.sh'
+HOME = Path.home()
+BIN = HOME / '.local/bin'
+SHARE = HOME / '.local/share'
+CONFIG = HOME / '.config/herdr-app'
+
+APP = ('https://releases.herdr.dev/app/0.1.21/herdr-app-linux-x86_64.tar.gz',
+       'bcd5055b2309268cdd9e7fa4b6ddfa3e3abc5c6ffb133dcbe61cea44a4a51d35')
+CORE = ('https://releases.herdr.dev/core/0.1.23/herdr-core-linux-x86_64.tar.gz',
+        'c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d')
+LEGACY_LAUNCHER = 'f13016a8cace84c26032de82f61945b29878fab267c06a3f79f926b9576701d7'
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def unpack(folder, release):
+    url, expected = release
+    folder.mkdir()
+    archive = folder.with_suffix('.tar.gz')
+    subprocess.run(['curl', '-q', '-fsSL', '--proto', '=https', '--retry', '2',
+                    '--max-time', '180', '-o', archive, url], check=True)
+    if digest(archive) != expected:
+        raise ValueError(f'Checksum mismatch for {url}')
+    subprocess.run(['tar', '-xzf', archive, '--no-same-owner', '-C', folder], check=True)
+    return folder
+
+
+class Plan:
+    """Check all targets before installing. Leave files from other installs alone."""
+
+    def __init__(self):
+        self.files = {}
+        self.links = {}
+        self.legacy = None
+
+    def add(self, target, source):
+        if target.is_symlink() or target.exists():
+            if (target.is_symlink() or not target.is_file()
+                    or not filecmp.cmp(target, source, shallow=False)
+                    or (os.access(source, os.X_OK) and not os.access(target, os.X_OK))):
+                raise ValueError(f'Preserved conflicting file: {target}')
+            return
+        self.files[target] = source
+
+    def link(self, target, source):
+        if target.is_symlink() and target.resolve() == source.resolve():
+            return
+        if (target == BIN / 'herdr-start' and not target.is_symlink() and target.is_file()
+                and digest(target) == LEGACY_LAUNCHER):
+            self.legacy = target
+        elif target.is_symlink() or target.exists():
+            raise ValueError(f'Preserved conflicting link target: {target}')
+        self.links[target] = source
+
+    def apply(self):
+        for target, source in self.files.items():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open('xb') as output, source.open('rb') as data:
+                shutil.copyfileobj(data, output)
+            target.chmod(0o755 if os.access(source, os.X_OK) else 0o644)
+        for target, source in self.links.items():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target == self.legacy:
+                # Only migrate the original hand-installed launcher, retaining a backup.
+                os.link(target, target.with_suffix('.pre-dotfiles'))
+                target.unlink()
+            target.symlink_to(os.path.relpath(source, target.parent))
+
+
+def desktop_entry(launcher):
+    path = str(launcher)
+    if any(c in path for c in '\n\r"\\`$'):
+        raise ValueError('Unsupported special character in the desktop launcher path')
+    if not re.fullmatch(r'[/a-zA-Z0-9._-]+', path):
+        path = '"' + path.replace('%', '%%') + '"'
+    return f"""[Desktop Entry]
+Type=Application
+Name=Herdr
+Comment=Terminals and coding agents that keep running
+Exec={path}
+Icon=herdr-app
+Terminal=false
+Categories=Development;
+StartupWMClass=herdr-app
+"""
+
+
+def desktop(plan, work):
+    app = unpack(work / 'app', APP) / 'herdr-app'
+    core = unpack(work / 'core', CORE)
+    for path in app.iterdir():
+        plan.add(SHARE / 'herdr-app' / path.name, path)
+    plan.add(SHARE / 'icons/hicolor/scalable/apps/herdr-app.svg', app / 'herdr-app.svg')
+    plan.add(BIN / 'herdr-core', core / 'herdr-core')
+    for name in ('LICENSE', 'THIRD-PARTY-NOTICES'):
+        plan.add(SHARE / 'herdr-core' / name, core / name)
+    plan.link(BIN / 'hc', BIN / 'herdr-core')
+    plan.link(BIN / 'herdr-app', SHARE / 'herdr-app/herdr-app')
+    plan.link(BIN / 'herdr-start', HERE / 'start.sh')
+    entry = work / 'herdr-app.desktop'
+    entry.write_text(desktop_entry(BIN / 'herdr-start'))
+    plan.add(SHARE / 'applications' / entry.name, entry)
+
+    defaults = {
+        'settings.json': {'telemetry': False, 'sounds': {'enabled': False},
+                          'font_ligatures': False, 'layouts': {'main': {
+                              'pane_gaps': 'off', 'sidebar_button': 'rail',
+                              'space_marks': 'color', 'helpers': 'show'}}},
+        'shared.json': {'frame.welcomed': 'skipped', 'workspace.panels': ['changes']},
+    }
+    for name, value in defaults.items():
+        if not (CONFIG / name).exists():
+            path = work / name
+            path.write_text(json.dumps(value, indent=2) + '\n')
+            plan.add(CONFIG / name, path)
+    keys = CONFIG / 'keys.json'
+    if keys.exists():
+        action = json.loads(keys.read_text()).get('global', {}).get('ctrl-shift-a')
+        if action is not None and action != 'mod.open:new-task':
+            raise ValueError(f'Preserved existing Ctrl+Shift+A in {keys}. Resolve the conflict first.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args()
+    if sys.platform != 'linux' or platform.machine() != 'x86_64' or sys.version_info < (3, 11):
+        parser.error('Requires Linux x86_64 and Python 3.11 or newer.')
+    if os.geteuid() == 0 or os.environ.get('HERDR_APP_HOME'):
+        parser.error('Run as your desktop user with HERDR_APP_HOME unset.')
+    subprocess.run([INSTALL, '--dry-run', 'herdr'], check=True)
+    with tempfile.TemporaryDirectory(prefix='herdr-') as tmp:
+        work = Path(tmp)
+        plan = Plan()
+        desktop(plan, work)
+        if not (CONFIG / 'dotfiles.done').exists():
+            pending = work / 'dotfiles.pending'
+            pending.touch()
+            plan.add(CONFIG / pending.name, pending)
+        subprocess.run([INSTALL, 'herdr'], check=True)
+        plan.apply()
+    print('Open Herdr from the desktop menu to finish setup.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
