@@ -1,4 +1,4 @@
-// Host preferences. Review keyboard, pointing devices, and coordinates on a new machine.
+// Host preferences. Review keyboard and pointing devices on a new machine.
 // Display modes and positions have one owner: ~/.config/kanshi/config.
 
 input {
@@ -34,6 +34,3 @@ input {
     warp-mouse-to-focus
     // focus-follows-mouse deliberately off — keyboard-driven focus only.
 }
-
-// Sunset coordinates: latitude and longitude in decimal degrees.
-spawn-at-startup "wlsunset" "-l" "0.00" "-L" "0.00"

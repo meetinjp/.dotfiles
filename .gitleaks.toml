@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+# Exempt only the exact synthetic GPG keygrip used in the setup tests.
+[[allowlists]]
+condition = "AND"
+paths = ['''^tests/test_key_setup\.py$''']
+regexTarget = "secret"
+regexes = ['''^ABCDEF0123456789ABCDEF0123456789ABCDEF01$''']

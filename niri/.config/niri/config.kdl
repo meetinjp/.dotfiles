@@ -1,5 +1,5 @@
 // niri — Wayland scrollable-tiling compositor.
-// Hardware and location preferences are kept in host.kdl.
+// Hardware preferences live in host.kdl. Keep location settings outside the checkout.
 //
 // Shell: Noctalia (Quickshell). Provides bar + launcher + notifications +
 // lock + polkit + wallpaper + idle handling. Runs `qs -c noctalia-shell` as
@@ -168,7 +168,9 @@ switch-events {
 // ─── SPAWN AT STARTUP ────────────────────────────────────────────────────────
 // Noctalia covers bar + launcher + notifications + lock + polkit + wallpaper.
 // xwayland-satellite handles X11 apps. kanshi manages multi-monitor.
-// wlsunset warms the display color temperature after sunset.
+// Optional local startup commands, including wlsunset.
+include optional=true "~/.config/niri-local.kdl"
+
 // Ghostty + Brave auto-launch and land in their workspaces (rules below).
 
 // Push Wayland env into the dbus activation env and, via --systemd, the

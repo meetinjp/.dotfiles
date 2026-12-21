@@ -59,6 +59,12 @@ preferences and source configuration, not an export of your home directory.
 Use `~/.zshrc.local` and Ghostty's `config.local` for local overrides. Both are
 optional and ignored. Review host-specific desktop settings before sharing them.
 
+CI scans the checked-out commit and its history with Gitleaks on pushes and
+pull requests. To check staged changes before publishing, run
+`gitleaks git --pre-commit --staged --redact=100` with Gitleaks 8.30.1.
+For public commits, set this checkout's email with
+`git config --local user.email "YOUR_GITHUB_NOREPLY_ADDRESS"`.
+
 CI verifies configuration linking in temporary homes, existing Python tests,
 and shell syntax/static checks. It does not validate a full OS installation,
 cloud authentication, macOS behavior, or graphical-session upgrades.

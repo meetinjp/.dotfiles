@@ -53,9 +53,17 @@ existing desktop session as a fallback.
 
 ## Personalize
 
-`niri/.config/niri/host.kdl` holds keyboard, pointing-device, and sunset-location
-preferences. `kanshi/.config/kanshi/config` alone owns display modes, refresh
+`niri/.config/niri/host.kdl` holds keyboard and pointing-device preferences.
+`kanshi/.config/kanshi/config` alone owns display modes, refresh
 rates, positions, and scaling. Review both before using another machine.
+
+For automatic color temperature changes, create `~/.config/niri-local.kdl`
+outside the linked Niri directory. Add the following line, replacing the
+placeholders with decimal degrees. Without this file, Niri skips wlsunset.
+
+```kdl
+spawn-at-startup "wlsunset" "-l" "LATITUDE" "-L" "LONGITUDE"
+```
 
 After editing display profiles, run `pkill -HUP -u "$(id -u)" -x kanshi`. Niri live-reloads its
 own configuration; validate it first with `niri validate`.
