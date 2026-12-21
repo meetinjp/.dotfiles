@@ -14,25 +14,28 @@ CONFIG = HOME / '.config/herdr-app'
 APP = HOME / '.local/bin/herdr-app'
 
 
-def bind_shortcut(path):
+def bind_shortcut(path, section='global', key='ctrl-shift-a', action='mod.open:new-task'):
     original = path.read_text()
     keys = json.loads(original)
-    bindings = keys.setdefault('global', {})
-    key, action = 'ctrl-shift-a', 'mod.open:new-task'
+    bindings = keys.setdefault(section, {})
     if key in bindings:
         if bindings[key] != action:
-            raise ValueError(f'Preserved existing Ctrl+Shift+A in {path}. Resolve the conflict first.')
+            raise ValueError(f'Preserved existing {key} in {path}. Resolve the conflict first.')
         return
-    if path.is_symlink():
-        raise ValueError(f'Cannot edit a linked keymap. Add Ctrl+Shift+A manually in {path}')
     bindings[key] = action
+    replace_json(path, original, keys)
+
+
+def replace_json(path, original, data):
+    if path.is_symlink():
+        raise ValueError(f'Cannot edit a linked configuration: {path}')
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode='w') as stream:
         temp = Path(stream.name)
-        json.dump(keys, stream, indent=2, ensure_ascii=False)
+        json.dump(data, stream, indent=2, ensure_ascii=False)
         stream.write('\n')
     try:
         if path.read_text() != original:
-            raise ValueError(f'Keymap changed during setup: {path}')
+            raise ValueError(f'Configuration changed during setup: {path}')
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
@@ -59,6 +62,36 @@ def accounts_layout(directory):
         json.dump(layout, stream, indent=2)
         stream.write('\n')
     return True
+
+
+def project_sidebar():
+    # Keep the built-in sidebar intact. Only the Spaces block uses this clone.
+    path = CONFIG / 'layouts/main-accounts.json'
+    original = path.read_text()
+    layout = json.loads(original)
+    blocks = [layout]
+    for block in blocks:
+        blocks.extend(block.get('children', []))
+    content = next((b['content'] for b in blocks if b.get('id') == 'spaces'), {})
+    if content.get('mod') not in ('sheet-side', 'project-side'):
+        raise ValueError(f'Expected the Herdr Spaces sidebar in {path}')
+
+    panel = CONFIG / 'mods/project-side'
+    if not panel.exists():
+        app('do', 'mod.clone', '{"name":"sheet-side","as":"project-side"}')
+    manifest = json.loads((panel / 'mod.json').read_text())
+    if manifest.get('cloned_from', {}).get('name') != 'sheet-side':
+        raise ValueError(f'Preserved unrelated mod: {panel}')
+    patch = ['patch', '-s', '-F0', '-p1', '-i', Path(__file__).with_name('project-side.patch')]
+    applied = subprocess.run([*patch, '--dry-run', '--force', '--reverse'], cwd=panel, capture_output=True)
+    if applied.returncode:
+        subprocess.run([*patch, '--dry-run', '--forward', '--batch'], cwd=panel, check=True)
+        subprocess.run([*patch, '--forward', '--batch'], cwd=panel, check=True)
+    app('check', panel)
+    if content['mod'] != 'project-side':
+        content['mod'] = 'project-side'
+        replace_json(path, original, layout)
+    bind_shortcut(CONFIG / 'keys.json', 'layout:main-accounts', 'ctrl-shift-n', 'project-side.new')
 
 
 def open_monitor():
@@ -89,6 +122,7 @@ def configure():
         raise TimeoutError('Herdr did not start within 30 seconds. Reopen Herdr to retry.')
     bind_shortcut(CONFIG / 'keys.json')
     accounts_layout(CONFIG / 'layouts')
+    project_sidebar()
     if status['layout'] == 'main':
         app('do', 'layout.switch', '--name', 'main-accounts')
     open_monitor()

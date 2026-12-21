@@ -86,6 +86,16 @@ across upgrades. Takt checks usage using existing provider logins. Its meters
 show plan limits, not invoices. Setup leaves shell hooks, workers, scheduling
 and MCP configuration alone.
 
+In `main-accounts`, click **+** beside **Spaces** or press `Ctrl+Shift+N`
+and choose a local project folder. The project opens on Herdr's built-in
+**Agents** tab. Priority sorting is the default and covers all projects.
+Selecting an open folder reuses its space. Press `Ctrl+Shift+A` from the
+dashboard to start a task in a separate worktree, or `Ctrl+Shift+T` for
+a shell. The command palette's **New space** still opens a regular terminal.
+This behavior uses a private copy of Herdr's Spaces sidebar. Only the
+temporary shell created for a new project is closed, after the Agents
+tab appears and Herdr reports the shell itself in the foreground.
+
 On first launch the installer also opens a local **Monitor** space running
 `abtop --mouse` unless one already exists. Closing the window keeps terminals
 running. Press `q` in the monitor to stop it. Run `abtop --mouse` in the

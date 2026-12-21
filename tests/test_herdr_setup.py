@@ -33,6 +33,33 @@ class HerdrSetupTests(unittest.TestCase):
             first_run.bind_shortcut(keys)
         self.assertEqual(keys.read_text(), original)
 
+    def test_project_picker_only_changes_spaces_and_the_accounts_layout_shortcut(self):
+        layout = self.root / 'layouts/main-accounts.json'
+        layout.parent.mkdir()
+        layout.write_text(json.dumps({'children': [{'children': [
+            {'id': 'spaces', 'content': {'mod': 'sheet-side', 'props': {'part': 'spaces'}}},
+            {'id': 'agents', 'content': {'mod': 'sheet-side'}},
+        ]}, {'id': 'takt', 'content': {'mod': 'takt'}}]}))
+        keys = self.root / 'keys.json'
+        keys.write_text('{"global":{"ctrl-shift-n":"space.new"}}')
+        panel = self.root / 'mods/project-side'
+        panel.mkdir(parents=True)
+        (panel / 'mod.json').write_text('{"cloned_from":{"name":"sheet-side"}}')
+        with patch.object(first_run, 'CONFIG', self.root), patch.object(first_run, 'app'), \
+                patch.object(first_run.subprocess, 'run') as command:
+            command.return_value.returncode = 0  # Already patched.
+            first_run.project_sidebar()
+            first_run.project_sidebar()
+        sidebar, takt = json.loads(layout.read_text())['children']
+        spaces, agents = sidebar['children']
+        self.assertEqual(spaces['content'], {'mod': 'project-side', 'props': {'part': 'spaces'}})
+        self.assertEqual(agents['content']['mod'], 'sheet-side')
+        self.assertEqual(takt['content']['mod'], 'takt')
+        self.assertEqual(json.loads(keys.read_text()), {
+            'global': {'ctrl-shift-n': 'space.new'},
+            'layout:main-accounts': {'ctrl-shift-n': 'project-side.new'},
+        })
+
     def test_failed_setup_keeps_retry_marker(self):
         pending = self.root / 'dotfiles.pending'
         pending.touch()
