@@ -1,0 +1,216 @@
+# Herdr Desktop
+
+Open a project in its own space. Each task gets a Git worktree, a branch and
+a separate Codex or Claude Code session.
+
+## Install on Linux x86_64
+
+You need Python 3.11+, Bash, Git, GNU Stow, curl, tar, patch, a C linker,
+Rust 1.88+ and Cargo (tested with Rust 1.96). If your temporary directory
+blocks execution, set `TMPDIR=/var/tmp`.
+
+Run the installer from the repository root as your desktop user.
+
+```sh
+./scripts/herdr/provision.py
+```
+
+The installer verifies SHA-256 for Herdr Desktop 0.1.21 and Core 0.1.23,
+installs under `~/.local`, links the mod and adds a desktop menu entry. Keep
+the checkout in place. Install and sign in to your preferred agent separately.
+Existing settings and unrelated keybindings stay intact. The original manual
+launcher is backed up as `herdr-start.pre-dotfiles` if migrated. Conflicting
+files stop provisioning. Use the default Herdr config directory.
+
+Open **Herdr** from the desktop menu or run `~/.local/bin/herdr-start`.
+On first launch the helper binds `Ctrl+Shift+A` after Herdr generates its
+keymap. New installations start with the Changes panel available, telemetry
+and sounds disabled. If setup fails, inspect `~/.config/herdr-app/dotfiles.log`
+and reopen the app to retry. Linking alone skips provisioning.
+
+Provisioning includes Takt 0.3.0 and its official desktop panel. First launch
+copies the shipped main layout into `main-accounts` with a resizable Accounts
+sidebar. Switch layouts with `Ctrl+Shift+L`. This personal copy keeps your edits
+across upgrades. Takt uses existing provider logins to show subscription
+usage and limits. It does not show charges. Setup leaves shell hooks, workers,
+scheduling and MCP configuration alone.
+
+### Existing installation
+
+`./install.sh herdr` links only the New Task window. Open the command palette
+with `Ctrl+Shift+P` and select **New Task**. For a shortcut, add
+`"ctrl-shift-a": "mod.open:new-task"` to the `global` section of
+`~/.config/herdr-app/keys.json`. Herdr keeps customized keymaps across updates,
+so review new default shortcuts after upgrading.
+
+## Start a task
+
+1. In `main-accounts`, click **+** beside **Spaces** or press `Ctrl+Shift+N`.
+   Choose a local project folder. Selecting an open folder reuses its space.
+2. On the **Agents** tab, press `Ctrl+Shift+A`. Choose Claude Code or Codex.
+3. Describe the task or paste a Trello card link. For an interactive session,
+   leave the input blank and turn off all optional requests.
+4. Review the base commit and branch, then select **Start Task**. Optional
+   requests go to the agent even when the description is blank. Trello access
+   requires the selected agent's MCP connection.
+
+The **Agents** tab shows all projects in Priority order by default. Press
+`Ctrl+Shift+T` for a shell. The command palette's **New space** opens a regular
+terminal. The project picker uses a private copy of Herdr's Spaces sidebar.
+It closes the temporary shell only after the Agents tab appears and Herdr
+reports the shell itself in the foreground.
+
+## Monitor sessions
+
+On first launch the installer also opens a local **Monitor** space running
+`abtop --mouse` unless one already exists. Closing the window keeps terminals
+running. Press `q` in the monitor to stop it. Run `abtop --mouse` in the
+Monitor tab to restart it. Process termination is manual. Avoid uppercase
+`X` unless you intend to terminate all eligible orphan listeners.
+
+The installer verifies the abtop 0.5.5 source archive, applies the
+[local Rust patches](../scripts/herdr/abtop) in order and runs a locked Cargo
+release build with two jobs by default (override with `CARGO_BUILD_JOBS`).
+`no-summaries.patch` disables sending session text to Claude for summaries
+and blocks the upstream self-updater. `codex-linux.patch` adds Linux Codex
+session detection, shared host accounting, process and port tracking, and
+safer process controls. The monitor still displays local session text.
+Shared host CPU and memory cannot be attributed to individual sessions.
+The installer records the build digest under `~/.local/share/abtop` and
+reuses matching builds. A stock binary would undo the privacy changes.
+
+## How New Task chooses a checkout
+
+### Repository
+
+When a remote terminal has focus, choose a local folder manually. **Start Task**
+stays disabled until Herdr finds a local repository with a usable base commit.
+For local terminals, New Task reads the foreground process's directory from
+Linux `/proc` on opening and checks it again before checkout. If the directory
+changes or cannot be verified, use **Choose folder**. Manual selections stay
+independent of the terminal. For both selection methods, New Task checks
+which repository owns the selected folder again before checkout. If a
+subfolder became a separate repository, select it again to confirm the target.
+
+### Default agent
+
+Projects under `~/work/` default to Codex, including when `~/work` is a
+symlink. Selecting a primary checkout through a symlink under `~/work/`
+also selects Codex when Herdr supplies that path through the picker or space.
+A work space's symlink applies while the terminal stays inside its target
+directory, including nested repositories.
+Linked worktrees follow the physical location of the primary checkout.
+Other projects default to Claude Code.
+For submodules, the default follows the outermost superproject's primary
+checkout. You can change the agent before launching.
+
+### Base commit and branch name
+
+**Start Task** creates a branch and a worktree from the displayed base commit,
+then launches the agent in a new space. The primary checkout is the default
+base, even from a linked worktree. If the primary branch has no commits,
+New Task uses the current linked checkout's commit when available.
+Uncommitted edits stay in their checkout.
+Hover over a base to see the full branch name and short commit ID.
+New Task rechecks the selected branch and commit before each checkout attempt.
+If either changes, review the updated base and press **Start Task** again.
+If no usable base remains, New Task clears the selection. Choose a repository
+with a commit to enable **Start Task** again.
+
+Branch names use the description or the card URL. New Task adds a numeric
+suffix for names held by local branches, worktrees without a first commit,
+or remote-tracking branches. It reads local refs again before checkout and
+uses Git's fetch mappings and each remote's exclusions to recover upstream names.
+Branch discovery uses only local refs. Fetch first if you need the latest
+names from GitHub. During checkout, Git may fetch missing objects in a partial clone.
+After scanning refs, New Task rechecks worktree ownership and dangling branch
+aliases. Git runs these checks and checkout creation as separate operations.
+If a branch such as `fix` blocks `fix/login`, the window uses `fix-login`.
+When remote names overlap, New Task reserves every matching branch name.
+After three naming conflicts, review the suggested name and press **Start Task**
+again. New Task rechecks the aliases it found before retrying.
+
+### Worktree paths
+
+New checkouts use Herdr's `worktrees.directory` setting (default
+`~/.herdr/worktrees`). The project folder includes a short suffix derived
+from the primary checkout path to distinguish repositories with the same name.
+With `--separate-git-dir`, Git may only report the metadata location from a
+linked checkout. New Task uses Git's listed path for the suffix. Check the
+selected agent when the displayed path points to the metadata directory.
+Existing worktrees stay in place. New Task skips occupied paths, including
+folders reserved by open spaces or renamed branches. It claims the new
+directory with `mkdir` and uses GNU `find` to check that the same directory
+is still empty before calling Git. If checkout fails without registering a
+worktree, New Task only tries to remove its unchanged, empty directory.
+
+## Troubleshooting
+
+### Checkout errors
+
+During startup, Escape and outside clicks leave the window open. The New Task
+shortcut can force it closed while Git continues. If that happens, check the
+path in the warning and the sidebar before starting another task.
+
+If Git reports an error after creating a checkout, inspect the output before
+choosing **Launch anyway**. Closing the window keeps the worktree.
+New Task shows **Close** only if Git leaves a branch without a checkout,
+reports a conflict for a registered worktree or leaves it `locked initializing`.
+The same applies when Git cannot verify the branch or worktree after a failed
+checkout. Inspect the branch and `git worktree list --porcelain` before
+starting again. New Task never deletes either.
+
+### Launch verification
+
+New Task checks the selected CLI in the original terminal and checkout
+for four consecutive samples with the same foreground process ID.
+Some Codex builds hide their working directory from Herdr. When Herdr
+reports Codex status but omits foreground details, New Task checks the
+terminal shell's live foreground process group through `/proc`. It must
+belong to a running Codex child on the same terminal. Only in this case
+can the shell's working directory stand in for an unreadable agent directory.
+Once New Task identifies the terminal, Herdr names its tab automatically
+so the tab shows the shell again when the agent exits.
+
+### Unconfirmed startup
+
+Check the terminal first. Startup checks cannot verify sign-in or task acceptance.
+
+**Check again** focuses the original agent's pane if it finds the agent
+running. It works even if the original CLI is no longer installed and never
+sends another task.
+
+Only choose **Resend task** after confirming the first launch failed. A shell
+may still be starting the agent. You can switch providers before resending.
+New Task checks the repository, checkout path, branch and commit again.
+It uses GNU `stat` to identify the worktree directory and its `.git` file.
+If the checkout was replaced or cannot be identified, inspect it manually.
+
+Before each launch, including **Retry launch**, **Launch anyway** and
+**Resend task**, New Task checks local processes through `/proc`. This includes
+parked agents and subagents without panes. A stopped agent in the checkout
+still blocks a launch because it can resume. If the live directory is
+unavailable, New Task uses Herdr's last foreground directory or the terminal's
+starting directory.
+
+If Herdr reports a new worker or a changed process ID or directory during
+verification, New Task rechecks the affected workers and verifies the checkout
+again. If those details keep changing, it pauses for a manual retry. If HEAD
+changed, review the displayed commit IDs and choose **Check again** before
+resending.
+
+## Develop the New Task mod
+
+Herdr runs the included `main.js` directly. Only contributors need TypeScript.
+After linking the package and starting Herdr Desktop, edit
+[`scripts/herdr/main.ts`](../scripts/herdr/main.ts) and run
+`./scripts/herdr/build.sh` with `tsc` on your PATH. Add `--watch` to rebuild
+on save or `--noEmit` to check types only. The build uses the installed
+mod's generated API declarations. Keep the TypeScript source and generated
+`herdr/.config/herdr-app/mods/new-task/main.js` together in commits.
+
+Run `herdr-app check ~/.config/herdr-app/mods/new-task` and open **New Task**
+in Herdr to verify the window after rebuilding. With Node.js and TypeScript
+installed, `./scripts/check.sh` compares the generated mod with a fresh build.
+On Linux it also tests the mod against disposable Git repositories. CI uses TypeScript 6.0.3
+and skips type checking because Herdr's native declarations are local.
