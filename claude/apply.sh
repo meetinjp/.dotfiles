@@ -41,6 +41,16 @@ with path.open("r+", encoding="utf-8") as f:
     changed = [k for k, v in DESIRED.items() if data.get(k) != v]
     data.update(DESIRED)
 
+    # Append at launch so the server keeps its Node options and exits on stdin EOF.
+    package = "@delorenj/mcp-server-trello"
+    servers = data.get("mcpServers")
+    trello = servers.get("trello") if isinstance(servers, dict) else None
+    if isinstance(trello, dict) and trello.get("command") == "npx" and trello.get("args") == ["-y", package]:
+        hook = "--import=data:text/javascript,process.stdin.once('end',()=>process.exit(0))"
+        launch = f'NODE_OPTIONS="$NODE_OPTIONS {hook}" exec mcp-server-trello'
+        trello["args"] = ["-y", "--package=" + package, "-c", launch]
+        changed.append("mcpServers.trello.args")
+
     if changed:
         f.seek(0)
         f.truncate()

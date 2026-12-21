@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 
@@ -76,6 +77,26 @@ class AgentSkillsTests(unittest.TestCase):
         self.assertNotIn('# Personal working agreements', guide.read_text())
         self.assertEqual(guide.read_text().count('<!-- dotfiles:caveman:start -->'), 1)
         self.assertFalse(guide.is_symlink())
+
+    def test_setup_wrapper_preserves_trello_node_options_at_launch(self):
+        package = '@delorenj/mcp-server-trello'
+        codex = self.put('.codex/config.toml', f'''[mcp_servers.trello]
+command = "npx"
+args = ["-y", "{package}"]
+env = {{ NODE_OPTIONS = "--enable-source-maps" }}
+''')
+        claude = self.put('.claude.json', json.dumps({'mcpServers': tomllib.loads(codex.read_text())['mcp_servers']}))
+        self.setup_wrapper()
+        server = tomllib.loads(codex.read_text())['mcp_servers']['trello']
+        self.assertEqual(server, json.loads(claude.read_text())['mcpServers']['trello'])
+        self.assertEqual(server['env']['NODE_OPTIONS'], '--enable-source-maps')
+        self.assertEqual(server['args'][:3], ['-y', '--package=' + package, '-c'])
+        stub = self.put('bin/mcp-server-trello', '#!/bin/sh\necho "$NODE_OPTIONS"\n')
+        stub.chmod(0o755)
+        options = subprocess.check_output(['/bin/sh', '-c', server['args'][3]], text=True,
+                                          env={'PATH': str(stub.parent), 'NODE_OPTIONS': '--trace-warnings'})
+        self.assertTrue(options.startswith('--trace-warnings --import=data:text/javascript,'))
+        self.assertIn("process.stdin.once('end',()=>process.exit(0))", options)
 
     def test_setup_wrapper_rejects_invalid_inputs_before_disabling_codex_plugins(self):
         cases = [('.claude/settings.json', '{'),

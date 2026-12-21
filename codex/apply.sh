@@ -309,7 +309,7 @@ with path.open("r+", encoding="utf-8") as config_file:
     fcntl.flock(config_file.fileno(), fcntl.LOCK_EX)
     raw = config_file.read()
     try:
-        tomllib.loads(raw)
+        config = tomllib.loads(raw)
     except tomllib.TOMLDecodeError as error:
         print(f"error: {path} is not valid TOML: {error}", file=sys.stderr)
         sys.exit(1)
@@ -318,6 +318,15 @@ with path.open("r+", encoding="utf-8") as config_file:
     if lines and not lines[-1].endswith(("\n", "\r")):
         lines[-1] += "\n"
     changed = []
+    # Append at launch so the server keeps its Node options and exits on stdin EOF.
+    package = "@delorenj/mcp-server-trello"
+    trello = value_at_path(config, ("mcp_servers", "trello"))
+    if isinstance(trello, dict) and trello.get("command") == "npx" and trello.get("args") == ["-y", package]:
+        hook = "--import=data:text/javascript,process.stdin.once('end',()=>process.exit(0))"
+        launch = f'NODE_OPTIONS="$NODE_OPTIONS {hook}" exec mcp-server-trello'
+        args = ["-y", "--package=" + package, "-c", launch]
+        DESIRED["mcp_servers.trello"] = {"args": render_toml_value(args)}
+
     for section, values in DESIRED.items():
         for key, value in values.items():
             if set_value(lines, section, key, value):
