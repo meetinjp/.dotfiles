@@ -567,7 +567,8 @@ test("an unrelated ref lock failure never triggers a suffix retry during a concu
 test("a tag named HEAD does not mask the checkout branch or commit", async t => {
 	const { repo, git, load, start, view, state, commands } = await fixture(t);
 	const dir = repo("editor");
-	git(dir, "tag", "HEAD");
+	// Newer Git rejects creating this legacy name through "git tag".
+	git(dir, "update-ref", "refs/tags/HEAD", "refs/heads/main");
 	git(dir, "commit", "-qm", "newer than tag", "--allow-empty");
 	await load(dir);
 	await start();
@@ -626,12 +627,12 @@ test("overlapping remote names reserve each possible branch name", async t => {
 	const { api, repo, git, home, load, view, start, commands, state } = await fixture(t);
 	const origin = repo("origin");
 	git(origin, "branch", "fix/login");
-	const fork = repo("fork");
-	git(fork, "branch", "fix/login-2");
 	const dir = join(home, "editor");
 	git(home, "clone", "-q", origin, dir);
-	git(dir, "remote", "add", "origin/fix", fork);
-	git(dir, "fetch", "-q", "origin/fix");
+	// Model an existing checkout even when Git disallows adding overlapping remotes.
+	git(dir, "config", "remote.origin/fix.url", join(home, "fork"));
+	git(dir, "config", "remote.origin/fix.fetch", "+refs/heads/*:refs/remotes/origin/fix/*");
+	git(dir, "update-ref", "refs/remotes/origin/fix/fix/login-2", "refs/heads/main");
 	await load(dir);
 	assert.equal(api.availableName("fix/login", view.project), "fix/login-3");
 	assert.equal(api.availableName("fix/fix/login-2", view.project), "fix/fix/login-2-2");
