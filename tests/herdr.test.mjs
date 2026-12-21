@@ -55,7 +55,7 @@ async function fixture(t) {
 	const host = {
 		home: () => home, appHome: () => home,
 		readTextFile: async path => {
-			if (path === "/proc/4321/stat") return "4321 (bash) S 100 4321 100 34815 4321 0";
+			if (path === "/proc/4321/stat") return state.shellStat ?? "4321 (bash) S 100 4321 100 34815 4321 0";
 			if (path === "/proc/1234/stat") {
 				if (state.processStat !== undefined) return state.processStat;
 				return "1234 (agent) S 200 1234 200 34816 1234 0";
@@ -90,6 +90,7 @@ async function fixture(t) {
 		panes: () => state.panes,
 		terminals: () => [...state.terminals, ...state.panes.map(p => ({
 			address: p.terminal, state: "live", cwd: p.cwd, program: p.program, foreground: { pid: 1234, cwd: p.cwd },
+			...p.terminalInfo,
 		}))],
 		spaces: () => state.spaces,
 		run: (name, args) => {
@@ -862,6 +863,44 @@ for (const reason of ["elsewhere", "unreadable"]) {
 		await start();
 		assert.equal(state.closed, true, view.error);
 		assert.deepEqual(commands.map(c => c.command), ["space.new", "pane.focus"]);
+	});
+}
+
+for (const [scenario, change] of [
+	["live foreground child", null],
+	["stale status after exit", s => { s.processStat = null; }],
+	["other foreground program", s => { s.processStat = s.processStat.replace("codex", "node"); }],
+	["stopped Codex", s => { s.processStat = s.processStat.replace(") S", ") T"); }],
+	["unrelated parent", s => { s.processStat = s.processStat.replace("4321", "1111"); }],
+	["other terminal", s => { s.processStat = s.processStat.replace("34815", "34816"); }],
+	["shell in another folder", s => { s.liveFolder = s.home; }],
+	["readable agent in another folder", s => { s.agentFolder = s.home; }],
+	["missing agent report", s => { s.panes[0].app = null; }],
+]) {
+	test("Codex without Herdr foreground metadata: " + scenario, async t => {
+		const { repo, load, start, state, view, commands } = await fixture(t);
+		await load(repo("work/editor"));
+		state.shellStat = "4321 (zsh) S 100 4321 4321 34815 1234 0";
+		state.processStat = "1234 (codex) S 4321 1234 4321 34815 1234 0";
+		state.agentFolder = "";
+		let polls = 0;
+		state.onPoll = () => {
+			if (++polls !== 1) return;
+			state.liveFolder = commands[0].folder;
+			Object.assign(state.panes[0], {
+				app: "codex", status: "working", terminalInfo: { pid: 4321, foreground: null, reported: true },
+			});
+			change?.(state);
+		};
+		await start();
+		assert.equal(state.closed, !change, view.error);
+		if (!change) assert.equal(polls, 4);
+		else {
+			assert.match(view.error, /Could not confirm Codex/);
+			await start(true);
+			assert.match(view.error, /busy/);
+		}
+		assert.equal(commands.length, 1);
 	});
 }
 

@@ -61,13 +61,15 @@ function foregroundPid(address: string | null, agent?: string): number | undefin
 	if (Number.isSafeInteger(pid) && pid > 0) return pid;
 }
 
-// Herdr can report the same foreground snapshot across multiple polls after a CLI exits.
-async function stillForeground(pid: number) {
+async function processStat(pid: number) {
 	const stat = await readTextFile("/proc/" + pid + "/stat").catch(() => null);
-	if (!stat) return false;
-	// Linux fields 3, 5 and 8 follow the parenthesized process name, which can contain ")".
-	const [state, , group, , , foreground] = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
-	return !["Z", "X", "x", "T", "t"].includes(state) && Number(group) > 0 && group === foreground;
+	if (!stat) return;
+	// Linux fields 3 through 8 follow the parenthesized name, which can contain ")".
+	const end = stat.lastIndexOf(") ");
+	const [state, parent, group, session, tty, foreground] = stat.slice(end + 2).split(" ");
+	if (!foreground || ["Z", "X", "x", "T", "t"].includes(state)) return;
+	return { name: stat.slice(stat.indexOf("(") + 1, end), parent: Number(parent),
+		group: Number(group), session, tty, foreground: Number(foreground) };
 }
 
 async function processFolder(pid: number) {
@@ -76,7 +78,30 @@ async function processFolder(pid: number) {
 }
 
 async function foregroundFolder(pid: number) {
-	if (await stillForeground(pid)) return processFolder(pid);
+	// Herdr can report the same foreground snapshot across multiple polls after a CLI exits.
+	const stat = await processStat(pid);
+	if (stat && stat.group > 0 && stat.group === stat.foreground) return processFolder(pid);
+}
+
+async function launchProcess(pane: PaneInfo, agent: string, folder: string) {
+	const pid = foregroundPid(pane.terminal, agent);
+	if (pid) return { pid, shell: undefined };
+
+	// Protected Codex processes can report status while Linux hides their cwd
+	// and Herdr omits foreground entirely. Verify the shell's live foreground job.
+	if (agent !== "codex" || pane.app !== "codex" || !pane.status ||
+		!pane.terminal || pane.terminal.includes("/")) return;
+	const terminal = terminals().find(t => t.address === pane.terminal && t.state === "live");
+	if (!terminal?.reported || terminal.foreground || terminal.program?.key !== agent || terminal.cwd !== folder) return;
+	const shell = terminal.pid;
+	if (!Number.isSafeInteger(shell) || shell <= 0) return;
+	const parent = await processStat(shell);
+	if (!parent || !Number.isSafeInteger(parent.foreground) || parent.foreground <= 0 ||
+		parent.foreground === parent.group || !Number(parent.tty)) return;
+	const child = await processStat(parent.foreground);
+	if (child?.name !== "codex" || child.parent !== shell || child.session !== parent.session ||
+		child.tty !== parent.tty || child.group !== parent.foreground || child.foreground !== child.group) return;
+	return { pid: parent.foreground, shell };
 }
 
 async function terminalFolder(address: string) {
@@ -477,10 +502,16 @@ async function openSpace(cx: AsyncContext, pending: Pending, agent: Program, act
 	for (let i = 0; i < 20; i++) {
 		await cx.sleep(150);
 		const active = checkoutSpaces(folder).map(running).find(Boolean);
-		const pid = active && foregroundPid(active.terminal, agent.key);
+		const job = active && await launchProcess(active, agent.key, folder);
+		const pid = job?.pid;
 		samples = pid && pid === lastPid ? samples + 1 : 1;
 		lastPid = pid;
-		if (active && pid && samples >= 4 && await foregroundFolder(pid) === folder) {
+		if (active && job && samples >= 4) {
+			// A readable agent directory always takes precedence over its shell's directory.
+			const cwd = await processFolder(job.pid) ?? (job.shell && await processFolder(job.shell));
+			if (cwd !== folder) continue;
+			const live = await processStat(job.pid);
+			if (!live || live.group <= 0 || live.group !== live.foreground) continue;
 			if (previousLaunch === pending.launchTab) run("pane.focus", { pane: active.pane });
 			return;
 		}

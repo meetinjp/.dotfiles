@@ -178,10 +178,13 @@ The same applies when Git cannot verify the branch or worktree after a failed
 checkout. Inspect the branch and `git worktree list --porcelain` before
 starting again. New Task never deletes either.
 
-New Task checks that Herdr reports the selected CLI with the same process ID
-in the original terminal and checkout for four consecutive samples. It then
-checks `/proc` to confirm that the process is still in the foreground,
-has not stopped and has the checkout root as its working directory.
+New Task checks the selected CLI in the original terminal and checkout
+for four consecutive samples with the same foreground process ID.
+Some Codex builds hide their working directory from Herdr. When Herdr
+reports Codex status but omits foreground details, New Task checks the
+terminal shell's live foreground process group through `/proc`. It must
+belong to a running Codex child on the same terminal. Only in this case
+can the shell's working directory stand in for an unreadable agent directory.
 Once New Task identifies the terminal, Herdr names its tab automatically
 so the tab shows the shell again when the agent exits.
 Startup checks cannot verify sign-in or task acceptance. If startup is unconfirmed,
