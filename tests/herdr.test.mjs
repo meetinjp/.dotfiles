@@ -866,8 +866,12 @@ for (const reason of ["elsewhere", "unreadable"]) {
 	});
 }
 
-for (const [scenario, change] of [
+for (const [scenario, change, reportAt = 1] of [
 	["live foreground child", null],
+	["first report on poll 18 leaves only three original samples", null, 18],
+	["first report after the original timeout", null, 30],
+	["first report on the final startup poll", null, 60],
+	["no report before the extended timeout", null, Infinity],
 	["stale status after exit", s => { s.processStat = null; }],
 	["other foreground program", s => { s.processStat = s.processStat.replace("codex", "node"); }],
 	["stopped Codex", s => { s.processStat = s.processStat.replace(") S", ") T"); }],
@@ -885,21 +889,47 @@ for (const [scenario, change] of [
 		state.agentFolder = "";
 		let polls = 0;
 		state.onPoll = () => {
-			if (++polls !== 1) return;
+			if (++polls !== 1 && polls !== reportAt) return;
+			const reported = polls >= reportAt;
 			state.liveFolder = commands[0].folder;
 			Object.assign(state.panes[0], {
-				app: "codex", status: "working", terminalInfo: { pid: 4321, foreground: null, reported: true },
+				app: reported ? "codex" : null, status: reported ? "working" : null,
+				terminalInfo: { pid: 4321, foreground: null, reported },
 			});
 			change?.(state);
 		};
 		await start();
-		assert.equal(state.closed, !change, view.error);
-		if (!change) assert.equal(polls, 4);
+		const confirmed = !change && Number.isFinite(reportAt);
+		assert.equal(state.closed, confirmed, view.error);
+		if (confirmed) assert.equal(polls, reportAt + 3);
 		else {
+			if (!Number.isFinite(reportAt)) assert.equal(polls, 60);
 			assert.match(view.error, /Could not confirm Codex/);
 			await start(true);
 			assert.match(view.error, /busy/);
 		}
+		assert.equal(commands.length, 1);
+	});
+}
+
+for (const [scenario, stop] of [
+	["Codex returns to the shell", s => { s.panes[0].program = { key: "zsh", shell: true }; }],
+	["the shell returns before its pane updates", s => { s.panes[0].terminalInfo.program = { key: "zsh", shell: true }; }],
+	["the terminal exits before its pane updates", s => { s.panes[0].terminalInfo.state = "exited"; }],
+	["the tab closes", s => { s.spaces[0].tabs = []; s.panes = []; }],
+]) {
+	test("the extended Codex wait ends when " + scenario, async t => {
+		const { repo, load, start, state, view, commands } = await fixture(t);
+		await load(repo("work/editor"));
+		let polls = 0;
+		state.onPoll = () => {
+			if (++polls === 1) state.panes[0].terminalInfo = { foreground: null, reported: false };
+			if (polls === 21) stop(state);
+		};
+		await start();
+		assert.equal(polls, 21);
+		assert.equal(state.closed, false);
+		assert.match(view.error, /Could not confirm Codex/);
 		assert.equal(commands.length, 1);
 	});
 }

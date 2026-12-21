@@ -164,6 +164,9 @@ starting again. New Task never deletes either.
 
 New Task checks the selected CLI in the original terminal and checkout
 for four consecutive samples with the same foreground process ID.
+If Herdr identifies Codex there but its first status report is late, New Task
+waits up to about nine seconds for the report. The extra wait ends if the tab
+closes, the terminal exits or the shell returns. A late start still gets all four checks.
 Some Codex builds hide their working directory from Herdr. When Herdr
 reports Codex status but omits foreground details, New Task checks the
 terminal shell's live foreground process group through `/proc`. It must

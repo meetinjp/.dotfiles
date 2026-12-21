@@ -496,17 +496,30 @@ async function openSpace(cx: AsyncContext, pending: Pending, agent: Program, act
 		else run("space.new", { ...launch, machine: "", tab: marker });
 	}
 
-	// A space can appear before its CLI starts. Wait for a sustained foreground program.
+	// A protected Codex process may be visible by name for seconds before its first
+	// status report. Only extend startup for that exact tab, terminal and checkout.
+	const requiredSamples = 4;
+	const initialPolls = 20; // 3 seconds
+	let startupPolls = initialPolls;
 	let samples = 0;
 	let lastPid: number | undefined;
-	for (let i = 0; i < 20; i++) {
+	// Reserve the remaining samples even when the first one arrives on the last poll.
+	for (let poll = 1; poll <= startupPolls + requiredSamples - 1; poll++) {
 		await cx.sleep(150);
 		const active = checkoutSpaces(folder).map(running).find(Boolean);
 		const job = active && await launchProcess(active, agent.key, folder);
+		if (!job && poll >= initialPolls) {
+			if (!active || agent.key !== "codex") break;
+			// A pane can still show Codex after its terminal exits or returns to the shell.
+			const terminal = terminals().find(t => t.address === active.terminal);
+			if (terminal?.state !== "live" || terminal.program?.shell) break;
+			if (poll === initialPolls && !active.status) startupPolls = 60; // 9 seconds total
+			if (poll >= startupPolls) break;
+		}
 		const pid = job?.pid;
 		samples = pid && pid === lastPid ? samples + 1 : 1;
 		lastPid = pid;
-		if (active && job && samples >= 4) {
+		if (active && job && samples >= requiredSamples) {
 			// A readable agent directory always takes precedence over its shell's directory.
 			const cwd = await processFolder(job.pid) ?? (job.shell && await processFolder(job.shell));
 			if (cwd !== folder) continue;
