@@ -41,11 +41,30 @@ def app(*args):
     return subprocess.check_output([APP, *args], text=True, timeout=5)
 
 
+def accounts_layout(directory):
+    target = directory / 'main-accounts.json'
+    if target.exists():
+        return False
+    layout = json.loads((directory / 'main.json').read_text())
+    if layout.get('type') != 'row':
+        raise ValueError('Expected the Herdr main layout to be a row.')
+    layout['cloned_from'] = {'name': 'main', 'version': app('--version').split()[-1]}
+    layout['children'].append({
+        'id': 'takt', 'type': 'block', 'size': {'px': 340}, 'min': 260, 'max': 800,
+        'resizable': True,
+        'content': {'mod': 'takt', 'props': {'view': 'accounts', 'docked': True}},
+    })
+    with target.open('x') as stream:
+        json.dump(layout, stream, indent=2)
+        stream.write('\n')
+    return True
+
+
 def configure():
     for _ in range(120):
         try:
             if (CONFIG / 'keys.json').is_file():
-                app('status')
+                status = json.loads(app('status'))
                 break
         except subprocess.CalledProcessError:
             pass
@@ -53,6 +72,9 @@ def configure():
     else:
         raise TimeoutError('Herdr did not start within 30 seconds. Reopen Herdr to retry.')
     bind_shortcut(CONFIG / 'keys.json')
+    accounts_layout(CONFIG / 'layouts')
+    if status['layout'] == 'main':
+        app('do', 'layout.switch', '--name', 'main-accounts')
 
 
 def main():

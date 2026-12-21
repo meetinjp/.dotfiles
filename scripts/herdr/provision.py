@@ -26,6 +26,8 @@ APP = ('https://releases.herdr.dev/app/0.1.21/herdr-app-linux-x86_64.tar.gz',
 CORE = ('https://releases.herdr.dev/core/0.1.23/herdr-core-linux-x86_64.tar.gz',
         'c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d')
 LEGACY_LAUNCHER = 'f13016a8cace84c26032de82f61945b29878fab267c06a3f79f926b9576701d7'
+TAKT = ('https://github.com/crmne/takt/releases/download/v0.3.0/takt_0.3.0_linux_amd64.tar.gz',
+        '9cf4bb7fc31d3a0872e6eddd157e3dd6d26d623b29f6d6b5c05ede00f79f82e9')
 
 
 def digest(path):
@@ -140,6 +142,20 @@ def desktop(plan, work):
             raise ValueError(f'Preserved existing Ctrl+Shift+A in {keys}. Resolve the conflict first.')
 
 
+def accounts(plan, work):
+    release = unpack(work / 'takt', TAKT)
+    plan.add(BIN / 'takt', release / 'takt')
+    plan.add(SHARE / 'takt/LICENSE', release / 'LICENSE')
+    # Generate the official panel in isolation before checking for local edits.
+    home = work / 'panel'
+    home.mkdir()
+    subprocess.run([release / 'takt', 'panel', 'install', 'desktop'], check=True,
+                   env={'HOME': str(home), 'PATH': os.environ['PATH']})
+    panel = home / '.config/herdr-app/mods/takt'
+    for path in panel.iterdir():
+        plan.add(CONFIG / 'mods/takt' / path.name, path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
@@ -152,6 +168,7 @@ def main():
         work = Path(tmp)
         plan = Plan()
         desktop(plan, work)
+        accounts(plan, work)
         if not (CONFIG / 'dotfiles.done').exists():
             pending = work / 'dotfiles.pending'
             pending.touch()

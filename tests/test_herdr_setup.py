@@ -76,3 +76,18 @@ class HerdrSetupTests(unittest.TestCase):
 
     def test_desktop_exec_quotes_spaces_and_escapes_field_codes(self):
         self.assertIn('Exec="/home/a b/%%u/start"', provision.desktop_entry('/home/a b/%u/start'))
+
+    def test_accounts_uses_a_private_copy_and_keeps_layout_edits(self):
+        main = self.root / 'main.json'
+        original = '{"type":"row","children":[{"id":"sidebar"}]}'
+        main.write_text(original)
+        with patch.object(first_run, 'app', return_value='herdr-app 0.1.21'):
+            first_run.accounts_layout(self.root)
+        self.assertEqual(main.read_text(), original)
+        clone = self.root / 'main-accounts.json'
+        sidebar, panel = json.loads(clone.read_text())['children']
+        self.assertEqual(sidebar['id'], 'sidebar')
+        self.assertEqual(panel['content']['props'], {'view': 'accounts', 'docked': True})
+        clone.write_text('{"custom":true}')
+        first_run.accounts_layout(self.root)
+        self.assertEqual(clone.read_text(), '{"custom":true}')

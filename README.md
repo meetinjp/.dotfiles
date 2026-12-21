@@ -77,6 +77,13 @@ keymap. New installations start with the Changes panel available, telemetry
 and sounds disabled. If setup fails, inspect `~/.config/herdr-app/dotfiles.log`
 and reopen the app to retry. Linking alone skips provisioning.
 
+Provisioning includes Takt 0.3.0 and its official desktop panel. First launch
+copies the shipped main layout into `main-accounts` with a resizable Accounts
+sidebar. Switch layouts with `Ctrl+Shift+L`. This personal copy keeps your edits
+across upgrades. Takt checks usage using existing provider logins. Its meters
+show plan limits, not invoices. Setup leaves shell hooks, workers, scheduling
+and MCP configuration alone.
+
 The `herdr` package links the New Task window for an existing Herdr Desktop
 installation. Open the command palette with `Ctrl+Shift+P` and select **New Task**.
 Choose a local repository and Claude Code or Codex. Describe the task, paste a
