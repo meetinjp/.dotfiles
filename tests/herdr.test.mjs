@@ -15,14 +15,17 @@ function temporary(t) {
 	return dir;
 }
 
-nodeTest("the distributed JavaScript matches the TypeScript source without a Herdr installation", t => {
-	const out = temporary(t);
-	const result = spawnSync("tsc", ["--project", "scripts/herdr", "--noCheck", "--outDir", out],
-		{ cwd: root, encoding: "utf8" });
-	if (result.error?.code === "ENOENT" && !process.env.CI) return t.skip("TypeScript unavailable");
-	assert.equal(result.status, 0, result.stdout || result.stderr || String(result.error));
-	assert.equal(readFileSync(join(out, "main.js"), "utf8"), source, "Run ./scripts/herdr/build.sh");
-});
+for (const [mod, project] of [["new-task", "scripts/herdr"], ["finish-task", "scripts/herdr/finish-task"]]) {
+	nodeTest(mod + " distributed JavaScript matches its TypeScript source without a Herdr installation", t => {
+		const out = temporary(t);
+		const result = spawnSync("tsc", ["--project", project, "--noCheck", "--outDir", out],
+			{ cwd: root, encoding: "utf8" });
+		if (result.error?.code === "ENOENT" && !process.env.CI) return t.skip("TypeScript unavailable");
+		assert.equal(result.status, 0, result.stdout || result.stderr || String(result.error));
+		const distributed = readFileSync(join(root, "herdr/.config/herdr-app/mods", mod, "main.js"), "utf8");
+		assert.equal(readFileSync(join(out, "main.js"), "utf8"), distributed, "Run ./scripts/herdr/build.sh");
+	});
+}
 
 // Runtime fixtures exercise Linux desktop commands, including GNU realpath -m.
 const test = process.platform === "linux" ? nodeTest : nodeTest.skip;
@@ -124,7 +127,7 @@ async function fixture(t) {
 		"export const host = {};",
 		...Object.keys(host).map(key => `export const ${key} = (...args) => host.${key}(...args);`),
 	].join("\n"));
-	Object.assign((await import(bridge)).host, host);
+	const native = Object.assign((await import(bridge)).host, host);
 	const entry = join(home, "main.mjs");
 	writeFileSync(entry, source + "\nexport { baseLabels, branchName, promptFor, taskLabels, worktreeRoot, projectAt, checkout, localFolder, availableName };");
 	const api = await import(pathToFileURL(entry));
@@ -144,8 +147,81 @@ async function fixture(t) {
 		view.start(cx, resend);
 		await job;
 	};
-	return { api, view, state, addTab, ...state };
+	return { api, view, state, addTab, native, ...state };
 }
+
+async function finishFixture(t, { ignored = false, inUse = false } = {}) {
+	const { home, native, state, api, git, repo } = await fixture(t);
+	const mod = join(root, "herdr/.config/herdr-app/mods/finish-task");
+	const entry = join(home, "finish.mjs");
+	writeFileSync(entry, readFileSync(join(mod, "main.js")));
+	mkdirSync(join(home, "mods"));
+	symlinkSync(mod, join(home, "mods/finish-task"));
+	const view = new (await import(pathToFileURL(entry))).default();
+	const primary = repo("editor");
+	const folder = join((await api.projectAt(primary)).parent, "fix-login");
+	git(primary, "worktree", "add", "-q", "-b", "fix/login", folder);
+	if (ignored) {
+		writeFileSync(join(primary, ".git/info/exclude"), ".env\n");
+		writeFileSync(join(folder, ".env"), "private");
+	}
+	if (inUse) git(primary, "worktree", "add", "-q", "--force", join(home, "other"), "fix/login");
+	state.spaces.push({ id: "task", folder, tabs: [] });
+	native.props = () => ({ space: "task" });
+	native.run = (command, args) => {
+		assert.equal(command, "space.close");
+		assert.deepEqual(args, { id: "task", confirmed: true });
+		state.spaces.length = 0;
+	};
+	native.exec = async (command, args) => {
+		assert.equal(command, "/usr/bin/python3");
+		assert.equal(args[3], folder);
+		const { status, stdout, stderr } = spawnSync(command, args, {
+			env: { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, ".config") }, encoding: "utf8",
+		});
+		return { code: status, stdout, stderr };
+	};
+	let job;
+	const cx = { focus_handle: () => ({ focus() {} }), notify() {}, spawn(fn) { job = fn(cx); } };
+	view.init({}, cx);
+	await job;
+	assert.equal(view.error, "");
+	return { view, state, folder, primary, git, async finish() { view.finish(cx); await job; } };
+}
+
+test("Finish task requires acknowledgement and rejects ignored files changed since preview", async t => {
+	const { view, state, folder, finish } = await finishFixture(t, { ignored: true });
+	await finish();
+	assert.equal(state.spaces.length, 1);
+	assert.equal(view.error, "");
+	view.ack = true;
+	writeFileSync(join(folder, ".env"), "changed");
+	await finish();
+	assert.match(view.error, /changed/);
+	assert.equal(state.spaces.length, 1);
+	assert.equal(readFileSync(join(folder, ".env"), "utf8"), "changed");
+});
+
+test("Finish task keeps Git warnings visible when another checkout needs the branch", async t => {
+	const { view, state, folder, finish } = await finishFixture(t, { inUse: true });
+	await finish();
+	assert.equal(existsSync(folder), false);
+	assert.match(view.warning, /Check local branch fix\/login/);
+	assert.equal(state.closed, false);
+	assert.deepEqual(state.notifications, []);
+	view.finish({ spawn: () => assert.fail("Cannot restart cleanup from a warning") });
+});
+
+test("Finish task closes the selected space and removes the merged local branch", async t => {
+	const { view, state, folder, primary, git, finish } = await finishFixture(t);
+	await finish();
+	assert.equal(view.error, "");
+	assert.equal(state.closed, true);
+	assert.equal(state.spaces.length, 0);
+	assert.equal(existsSync(folder), false);
+	assert.equal(git(primary, "branch", "--list", "fix/login"), "");
+	assert.deepEqual(state.notifications, [{ title: "Task finished", body: "Removed worktree and local branch." }]);
+});
 
 test("failed discovery keeps its diagnostic and disables Start Task until a valid project loads", async t => {
 	const { view, repo, home, load, start, commands } = await fixture(t);

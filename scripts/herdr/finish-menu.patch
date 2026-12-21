@@ -1,0 +1,14 @@
+--- a/menus.js
++++ b/menus.js
+@@ -125,6 +125,11 @@
+       command("Rename", "square-pen", "space.rename"),
+       ...(this.git ? [worktree("New worktree", "new"), worktree("Open worktree", "open")] : []),
+       ...(this.git === "linked" ? [worktree("Remove worktree", "remove")] : []),
++      ...(this.git === "linked" && spaces().some(s => s.id === id && !s.machine && s.folder) ? [{
++        label: "Finish task", icon: "check", action: () => {
++          closeOverlay(props().overlay);
++          openOverlay({ mod: "finish-task", kind: "dialog", modal: true, width: 540, height: 410, props: { space: id } });
++        } }] : []),
+       { label: "Color", icon: "circle-check", action: () => { this.colors = !this.colors; this.colorAt = -1; } },
+       { ...command("Close", "x", "space.close"), separated: true },
+     ];

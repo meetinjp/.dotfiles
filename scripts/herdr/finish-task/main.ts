@@ -1,0 +1,153 @@
+// Generated as main.js by scripts/herdr/build.sh.
+import { View, div, type AsyncContext, type Color, type Context, type FocusHandle } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
+import { appHome, checking, closeOverlay, exec, notify, panes, props, run, spaces, terminals, theme } from "herdr";
+
+type Plan = {
+	token: string; branch: string; base: string | null; count: number; examples: string[];
+};
+type Target = ReturnType<typeof target>;
+
+function target(id: string) {
+	const space = spaces().find(s => s.id === id);
+	if (!space?.folder || space.machine) throw new Error("Select a local task space.");
+	const folder = space.folder;
+	const tabs = space.tabs.map(t => t.id);
+	const live = terminals().filter(t => t.state === "live" && !t.address.includes("/"));
+	const inside = (cwd: string | null) => cwd === folder || cwd?.startsWith(folder + "/");
+	const owners: Record<string, number> = {};
+	for (const pane of panes()) {
+		if (!tabs.includes(pane.tab) || !pane.terminal) continue;
+		const terminal = live.find(t => t.address === pane.terminal);
+		if (!terminal || !Number.isSafeInteger(terminal.pid) || terminal.pid <= 0 ||
+			!inside(pane.cwd) || !inside(terminal.foreground?.cwd ?? terminal.cwd)) {
+			throw new Error("A terminal cannot be verified in this worktree. Check its tabs.");
+		}
+		owners[pane.terminal] = terminal.pid;
+	}
+	checkExclusive(folder, id, owners);
+	return { id, folder, tabs, owners };
+}
+
+function checkExclusive(folder: string, id: string, owners: Record<string, number>) {
+	const inside = (cwd: string | null) => cwd === folder || cwd?.startsWith(folder + "/");
+	if (spaces().some(s => s.id !== id && !s.machine && inside(s.folder)) ||
+		terminals().some(t => t.state === "live" && !t.address.includes("/") && !owners[t.address] &&
+			(inside(t.cwd) || inside(t.foreground?.cwd)))) {
+		throw new Error("Another space or terminal uses this worktree. Close it first.");
+	}
+}
+
+async function helper<T>(folder: string, request: object): Promise<T> {
+	const base = appHome();
+	const r = await exec("/usr/bin/python3", ["-I", base + "/mods/finish-task/cleanup.py",
+		base, folder, JSON.stringify(request)], { timeout: 180000 });
+	if (r.code !== 0) throw new Error(r.stderr.trim() || "Could not verify task cleanup.");
+	return JSON.parse(r.stdout);
+}
+
+export default class FinishTask extends View {
+	private focus!: FocusHandle;
+	private selected?: Target;
+	private plan?: Plan;
+	private ack = false;
+	private busy = false;
+	private error = "";
+	private warning = "";
+
+	override init(_props: unknown, cx: AsyncContext) {
+		this.focus = cx.focus_handle();
+		this.focus.focus();
+		if (checking()) return;
+		cx.spawn(async cx => {
+			try {
+				this.selected = target(props().space);
+				this.plan = await helper<Plan>(this.selected.folder, { action: "preview" });
+			} catch (error) {
+				this.error = String(error);
+			}
+			cx.notify();
+		});
+	}
+
+	private finish(cx: Context) {
+		const plan = this.plan, selected = this.selected;
+		if (!plan || !selected || this.busy || this.error || this.warning || (plan.count && !this.ack)) return;
+		this.busy = true;
+		cx.notify();
+		cx.spawn(async cx => {
+			let closed = false;
+			try {
+				const unchanged = () => {
+					if (JSON.stringify(target(selected.id)) !== JSON.stringify(selected)) {
+						throw new Error("Task terminals changed. Reopen Finish task.");
+					}
+				};
+				unchanged();
+				const args = { token: plan.token, ack: this.ack };
+				await helper<null>(selected.folder, { ...args, action: "prepare" });
+				unchanged();
+				run("space.close", { id: selected.id, confirmed: true });
+				closed = true;
+				const deadline = Date.now() + 10000;
+				while (spaces().some(s => s.id === selected.id) ||
+					terminals().some(t => t.state === "live" && selected.owners[t.address])) {
+					if (Date.now() >= deadline) throw new Error("The space is still closing. Worktree kept.");
+					await cx.sleep(100);
+				}
+				checkExclusive(selected.folder, "", {});
+				const result = await helper<string | { warning: string }>(selected.folder, { ...args, action: "finish" });
+				if (typeof result !== "string") {
+					this.warning = result.warning;
+					this.busy = false;
+					cx.notify();
+					return;
+				}
+				notify({ title: "Task finished", body: result });
+				closeOverlay(props().overlay);
+			} catch (error) {
+				this.busy = false;
+				this.error = String(error) + (closed ? " Check git worktree list before reopening the task." : "");
+				cx.notify();
+			}
+		});
+	}
+
+	override render() {
+		const t = theme() as Record<string, Color>;
+		const plan = this.plan;
+		const details = this.warning || this.error;
+		const close = () => { if (!this.busy) closeOverlay(props().overlay); };
+		const button = (id: string, label: string, action: (cx: Context) => void, enabled: boolean) =>
+			h_flex().id(id).px(12).h(32).rounded(8).items_center().bg(id === "finish" ? t.solid : t.raised)
+				.text_color(id === "finish" ? t.solid_foreground : t.foreground).child(label)
+				.when(!enabled, el => el.opacity(0.5))
+				.when(enabled, el => el.cursor_pointer().hover(s => s.opacity(0.85)).on_click((_, cx) => action(cx)));
+		return v_flex().size_full().p(20).gap(10).text_size(13).text_color(t.foreground).bg(t.popover)
+			.track_focus(this.focus).on_key_down((e, cx) => {
+				if (e.key === "escape") { cx.stop_propagation(); close(); }
+			})
+			.child(div().text_size(18).font_medium().child(this.warning ? "Cleanup needs attention" : "Finish task?"))
+			.child(div().font_medium().child(plan?.branch ?? (this.error ? "Cleanup blocked" : "Checking worktree…")))
+			.when(!!this.selected, el => el.child(div().text_size(12).text_color(t.muted).truncate()
+				.child(this.selected!.folder).tooltip(this.selected!.folder)))
+			.when(!!plan && !details, el => el
+				.child(div().child("Stop agents and servers first. This closes all tabs and removes the worktree."))
+				.child(div().child(plan?.base ? "Delete local branch only if merged into " + plan.base + " and Git allows it."
+					: "Keep local branch."))
+				.when(!!plan?.count, el => el
+					.child(div().text_color(t.blocked).child("Ignored files (" + plan!.count + ") will be lost. Save any secrets and exports first."))
+					.children(plan!.examples.map(name => div().text_size(12).truncate().child(name).tooltip(name)))
+					.child(h_flex().child(button("ack", (this.ack ? "☑ " : "☐ ") + "Delete all ignored files", cx => {
+						this.ack = !this.ack;
+						cx.notify();
+					}, !this.busy)))))
+			.child(details ? div().flex_1().min_h(0).overflow_y_scrollbar()
+				.text_color(this.warning ? t.working : t.blocked).child(details) : div().flex_1())
+			.child(h_flex().gap(8).justify_end()
+				.when(!!details, el => el.child(button("copy", "Copy details", cx => cx.write_to_clipboard(details), true)))
+				.child(button("cancel", details ? "Close" : "Cancel", close, !this.busy))
+				.when(!details, el => el.child(button("finish", this.busy ? "Finishing…" : "Finish task",
+					cx => this.finish(cx), !!plan && !this.busy && (!plan.count || this.ack)))));
+	}
+}

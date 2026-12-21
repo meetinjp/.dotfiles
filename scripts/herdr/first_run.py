@@ -82,11 +82,13 @@ def project_sidebar():
     manifest = json.loads((panel / 'mod.json').read_text())
     if manifest.get('cloned_from', {}).get('name') != 'sheet-side':
         raise ValueError(f'Preserved unrelated mod: {panel}')
-    patch = ['patch', '-s', '-F0', '-p1', '-i', Path(__file__).with_name('project-side.patch')]
-    applied = subprocess.run([*patch, '--dry-run', '--force', '--reverse'], cwd=panel, capture_output=True)
-    if applied.returncode:
-        subprocess.run([*patch, '--dry-run', '--forward', '--batch'], cwd=panel, check=True)
-        subprocess.run([*patch, '--forward', '--batch'], cwd=panel, check=True)
+    app('check', CONFIG / 'mods/finish-task')
+    for name in ('project-side.patch', 'finish-menu.patch'):
+        patch = ['patch', '-s', '-F0', '-p1', '-i', Path(__file__).with_name(name)]
+        applied = subprocess.run([*patch, '--dry-run', '--force', '--reverse'], cwd=panel, capture_output=True)
+        if applied.returncode:
+            subprocess.run([*patch, '--dry-run', '--forward', '--batch'], cwd=panel, check=True)
+            subprocess.run([*patch, '--forward', '--batch'], cwd=panel, check=True)
     app('check', panel)
     if content['mod'] != 'project-side':
         content['mod'] = 'project-side'

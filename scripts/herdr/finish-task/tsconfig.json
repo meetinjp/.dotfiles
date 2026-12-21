@@ -1,0 +1,6 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "outDir": "../../../herdr/.config/herdr-app/mods/finish-task" },
+  "files": ["main.ts"],
+  "include": ["../gpui-kit.d.ts"]
+}

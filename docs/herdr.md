@@ -16,7 +16,7 @@ Run the installer from the repository root as your desktop user.
 ```
 
 The installer verifies SHA-256 for Herdr Desktop 0.1.21 and Core 0.1.23,
-installs under `~/.local`, links the mod and adds a desktop menu entry. Keep
+installs under `~/.local`, links the mods and adds a desktop menu entry. Keep
 the checkout in place. Install and sign in to your preferred agent separately.
 Existing settings and unrelated keybindings stay intact. The original manual
 launcher is backed up as `herdr-start.pre-dotfiles` if migrated. Conflicting
@@ -37,11 +37,15 @@ scheduling and MCP configuration alone.
 
 ### Existing installation
 
-`./install.sh herdr` links only the New Task window. Open the command palette
+`./install.sh herdr` links the New Task and Finish task mods. Open the command palette
 with `Ctrl+Shift+P` and select **New Task**. For a shortcut, add
 `"ctrl-shift-a": "mod.open:new-task"` to the `global` section of
 `~/.config/herdr-app/keys.json`. Herdr keeps customized keymaps across updates,
 so review new default shortcuts after upgrading.
+
+To update an existing `main-accounts` sidebar, link the mods and run
+`python3 -c 'from scripts.herdr.first_run import project_sidebar; project_sidebar()'`
+from the repository root with Herdr running.
 
 ## Start a task
 
@@ -59,6 +63,27 @@ The **Agents** tab shows all projects in Priority order by default. Press
 terminal. The project picker uses a private copy of Herdr's Spaces sidebar.
 It closes the temporary shell only after the Agents tab appears and Herdr
 reports the shell itself in the foreground.
+
+## Finish a task
+
+1. Save your changes and stop agents, servers and other writers. Check **Monitor**
+   for background processes. Keep the worktree and branch idle during cleanup.
+2. Right-click the task in the project sidebar and choose **Finish task**.
+   Verify the folder and branch. Back up any ignored files you need, including
+   secrets and exports. **Delete all ignored files** covers every ignored file,
+   even when the dialog lists only a few examples.
+3. Click **Finish task**. Herdr closes the space and its tabs. The helper checks
+   the worktree again and runs `git worktree remove` without forcing removal.
+
+Only clean, unlocked local New Task worktrees qualify. Uncommitted changes,
+untracked files and unfinished Git operations block cleanup. Manage checkouts
+with submodules manually. If removal fails after the tabs close, check
+`git worktree list` and use **Open worktree** to reopen a remaining checkout.
+
+The helper runs `git branch -d` only when the task tip is already in the primary
+checkout's current local `main` or `master`. Git can still refuse deletion.
+Squash merges and stale local branches can leave the task branch in place.
+Remote branches stay untouched. Choose **Remove worktree** to keep the branch.
 
 ## Monitor sessions
 
@@ -202,18 +227,20 @@ again. If those details keep changing, it pauses for a manual retry. If HEAD
 changed, review the displayed commit IDs and choose **Check again** before
 resending.
 
-## Develop the New Task mod
+## Develop the task mods
 
 Herdr runs the included `main.js` directly. Only contributors need TypeScript.
 After linking the package and starting Herdr Desktop, edit
-[`scripts/herdr/main.ts`](../scripts/herdr/main.ts) and run
+[`scripts/herdr/main.ts`](../scripts/herdr/main.ts) or
+[`scripts/herdr/finish-task/main.ts`](../scripts/herdr/finish-task/main.ts) and run
 `./scripts/herdr/build.sh` with `tsc` on your PATH. Add `--watch` to rebuild
 on save or `--noEmit` to check types only. The build uses the installed
-mod's generated API declarations. Keep the TypeScript source and generated
-`herdr/.config/herdr-app/mods/new-task/main.js` together in commits.
+mod's generated API declarations. Commit each TypeScript source with its
+generated `main.js`. Finish task also uses the Python helper beside its
+generated file. It runs only when previewing or confirming cleanup.
 
-Run `herdr-app check ~/.config/herdr-app/mods/new-task` and open **New Task**
-in Herdr to verify the window after rebuilding. With Node.js and TypeScript
-installed, `./scripts/check.sh` compares the generated mod with a fresh build.
+Run `herdr-app check ~/.config/herdr-app/mods/new-task` and
+`herdr-app check ~/.config/herdr-app/mods/finish-task` after rebuilding.
+With Node.js and TypeScript installed, `./scripts/check.sh` compares both mods with a fresh build.
 On Linux it also tests the mod against disposable Git repositories. CI uses TypeScript 6.0.3
 and skips type checking because Herdr's native declarations are local.
