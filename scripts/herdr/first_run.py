@@ -1,6 +1,7 @@
 """Finish setup once Herdr has generated its own defaults."""
 
 import fcntl
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -14,8 +15,6 @@ APP = HOME / '.local/bin/herdr-app'
 
 
 def bind_shortcut(path):
-    if path.is_symlink():
-        raise ValueError(f'Cannot edit a linked keymap. Add Ctrl+Shift+A manually in {path}')
     original = path.read_text()
     keys = json.loads(original)
     bindings = keys.setdefault('global', {})
@@ -24,6 +23,8 @@ def bind_shortcut(path):
         if bindings[key] != action:
             raise ValueError(f'Preserved existing Ctrl+Shift+A in {path}. Resolve the conflict first.')
         return
+    if path.is_symlink():
+        raise ValueError(f'Cannot edit a linked keymap. Add Ctrl+Shift+A manually in {path}')
     bindings[key] = action
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode='w') as stream:
         temp = Path(stream.name)
@@ -60,6 +61,21 @@ def accounts_layout(directory):
     return True
 
 
+def open_monitor():
+    spaces = json.loads(app('ls'))['spaces']
+    if any(not s.get('machine') and s.get('name') == 'Monitor' for s in spaces):
+        return
+    binary = HOME / '.local/bin/abtop'
+    record = json.loads((HOME / '.local/share/abtop/dotfiles-build.json').read_text())
+    with binary.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != record['sha256']:
+            raise ValueError('Refusing to launch a different abtop build.')
+    app('do', 'space.new', json.dumps({
+        'name': 'Monitor', 'folder': str(HOME), 'machine': '', 'tab': 'abtop',
+        'focus': False, 'argv': [str(binary), '--mouse'],
+    }))
+
+
 def configure():
     for _ in range(120):
         try:
@@ -75,6 +91,7 @@ def configure():
     accounts_layout(CONFIG / 'layouts')
     if status['layout'] == 'main':
         app('do', 'layout.switch', '--name', 'main-accounts')
+    open_monitor()
 
 
 def main():

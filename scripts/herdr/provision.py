@@ -28,6 +28,10 @@ CORE = ('https://releases.herdr.dev/core/0.1.23/herdr-core-linux-x86_64.tar.gz',
 LEGACY_LAUNCHER = 'f13016a8cace84c26032de82f61945b29878fab267c06a3f79f926b9576701d7'
 TAKT = ('https://github.com/crmne/takt/releases/download/v0.3.0/takt_0.3.0_linux_amd64.tar.gz',
         '9cf4bb7fc31d3a0872e6eddd157e3dd6d26d623b29f6d6b5c05ede00f79f82e9')
+ABTOP = ('https://github.com/graykode/abtop/releases/download/v0.5.5/source.tar.gz',
+         'b1deee662f3ee3b4b511ffab9425b88e998fc44e69bda177e8f21f4de8e31ea1')
+PATCHES = [HERE / 'abtop' / name for name in ('no-summaries.patch', 'codex-linux.patch')]
+LEGACY_ABTOP = '72c43ecf7455afa19bda42a76a1e4020dc6036218376f43d59cf353d78cdc26c'
 
 
 def digest(path):
@@ -123,11 +127,10 @@ def desktop(plan, work):
     entry.write_text(desktop_entry(BIN / 'herdr-start'))
     plan.add(SHARE / 'applications' / entry.name, entry)
 
+    layout = {'pane_gaps': 'off', 'sidebar_button': 'rail', 'space_marks': 'color', 'helpers': 'show'}
     defaults = {
         'settings.json': {'telemetry': False, 'sounds': {'enabled': False},
-                          'font_ligatures': False, 'layouts': {'main': {
-                              'pane_gaps': 'off', 'sidebar_button': 'rail',
-                              'space_marks': 'color', 'helpers': 'show'}}},
+                          'font_ligatures': False, 'layouts': {'main': layout, 'main-accounts': layout}},
         'shared.json': {'frame.welcomed': 'skipped', 'workspace.panels': ['changes']},
     }
     for name, value in defaults.items():
@@ -156,6 +159,43 @@ def accounts(plan, work):
         plan.add(CONFIG / 'mods/takt' / path.name, path)
 
 
+def monitor(plan, work):
+    dest = SHARE / 'abtop'
+    binary = BIN / 'abtop'
+    stamp = dest / 'dotfiles-build.json'
+    recipe = [ABTOP[1], *(digest(path) for path in PATCHES)]
+    for path in PATCHES:
+        plan.add(dest / path.name, path)
+    plan.add(dest / 'LICENSE', HERE / 'abtop/LICENSE')
+    source = work / 'source.txt'
+    source.write_text(f'{ABTOP[0]}\n{ABTOP[1]}  source.tar.gz\n')
+    plan.add(dest / source.name, source)
+
+    if binary.exists() or binary.is_symlink():
+        if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
+            raise ValueError(f'Preserved conflicting abtop installation: {binary}')
+        actual = digest(binary)
+        if stamp.exists():
+            if json.loads(stamp.read_text()) == {'recipe': recipe, 'sha256': actual}:
+                return
+            raise ValueError(f'Installed abtop or patch set changed. Inspect {stamp} before rebuilding.')
+        if actual != LEGACY_ABTOP:
+            raise ValueError(f'Preserved unknown abtop build: {binary}')
+    else:
+        src = unpack(work / 'source', ABTOP) / 'abtop-0.5.5'
+        for path in PATCHES:
+            subprocess.run(['patch', '--batch', '--forward', '-F0', '-p1', '-i', path],
+                           cwd=src, check=True)
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--target-dir', work / 'target',
+                        '--jobs', os.environ.get('CARGO_BUILD_JOBS', '2')], cwd=src, check=True)
+        built = work / 'target/release/abtop'
+        actual = digest(built)
+        plan.add(binary, built)
+    record = work / stamp.name
+    record.write_text(json.dumps({'recipe': recipe, 'sha256': actual}) + '\n')
+    plan.add(stamp, record)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
@@ -169,6 +209,7 @@ def main():
         plan = Plan()
         desktop(plan, work)
         accounts(plan, work)
+        monitor(plan, work)
         if not (CONFIG / 'dotfiles.done').exists():
             pending = work / 'dotfiles.pending'
             pending.touch()

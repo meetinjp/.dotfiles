@@ -1,0 +1,60 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -496,7 +496,6 @@
+     /// by [`App::drain_and_retry_summaries`].
+     pub fn tick(&mut self) {
+         self.tick_no_summaries();
+-        self.drain_and_retry_summaries();
+     }
+ 
+     /// Refresh all monitored data WITHOUT spawning background summary jobs.
+@@ -840,8 +839,12 @@
+     }
+ }
+ 
++// Never send local session text to an agent, even if a future caller requests summaries.
++fn generate_summary(_: &str, _: &str) -> Option<String> { None }
++
+ /// Call `claude --print` via stdin pipe to summarize a prompt.
+ /// Returns `None` on timeout so the caller can retry later.
++#[cfg(any())]
+ fn generate_summary(prompt: &str, assistant_text: &str) -> Option<String> {
+     use std::io::Write;
+     use std::process::{Command, Stdio};
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -97,7 +97,7 @@
+ 
+     // --update flag: self-update via GitHub releases installer
+     if std::env::args().any(|a| a == "--update") {
+-        return run_update();
++        return Err(io::Error::other("Local build. Reapply the no-summaries patch when upgrading abtop."));
+     }
+ 
+     // --setup flag: configure StatusLine hook and exit
+@@ -173,16 +173,7 @@
+         if demo_mode {
+             demo::populate_demo(&mut app);
+         } else {
+-            app.tick();
+-            // Wait for summaries: retry-aware budget (up to 30s total to allow 2 × 10s attempts + slack)
+-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+-            while std::time::Instant::now() < deadline {
+-                app.drain_and_retry_summaries();
+-                if !app.has_pending_summaries() && !app.has_retryable_summaries() {
+-                    break;
+-                }
+-                std::thread::sleep(Duration::from_millis(500));
+-            }
++            app.tick_no_summaries();
+         }
+         print_snapshot(&app);
+         return Ok(());
+@@ -503,6 +494,7 @@
+     }
+ }
+ 
++#[allow(dead_code)]
+ fn run_update() -> io::Result<()> {
+     let current = env!("CARGO_PKG_VERSION");
+     println!("abtop v{current} — checking for updates...\n");

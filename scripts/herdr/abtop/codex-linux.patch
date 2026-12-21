@@ -1,0 +1,3825 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -81,6 +81,58 @@
+             Self::Context | Self::Quota | Self::Tokens => NarrowTab::Usage,
+             Self::Ports | Self::Mcp => NarrowTab::System,
+         }
++    }
++}
++
++struct KillConfirmation {
++    pid: u32,
++    session_id: String,
++    agent_cli: &'static str,
++    requested_at: Instant,
++    #[cfg(target_os = "linux")]
++    start_ticks: u64,
++    #[cfg(target_os = "linux")]
++    handle: crate::collector::process::PidFd,
++    #[cfg(target_os = "linux")]
++    executable: (u64, u64),
++}
++
++impl KillConfirmation {
++    #[cfg(target_os = "linux")]
++    fn executable_id(pid: u32) -> Option<(u64, u64)> {
++        use std::os::unix::fs::MetadataExt;
++        let exe = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
++        Some((exe.dev(), exe.ino()))
++    }
++
++    #[cfg(target_os = "linux")]
++    fn sole_rollout(&self) -> Option<PathBuf> {
++        let mut files = crate::collector::mcp::map_pid_to_rollouts(&[self.pid]);
++        let paths = files.remove(&self.pid)?;
++        let first = paths.first()?;
++        paths.iter().all(|p| p == first).then(|| first.clone())
++    }
++
++    fn new(session: &AgentSession) -> Option<Self> {
++        Some(Self {
++            pid: session.pid,
++            session_id: session.session_id.clone(),
++            agent_cli: session.agent_cli,
++            requested_at: Instant::now(),
++            #[cfg(target_os = "linux")]
++            start_ticks: crate::collector::process_start_ticks(session.pid)?,
++            #[cfg(target_os = "linux")]
++            handle: crate::collector::process::PidFd::open(session.pid).ok()?,
++            #[cfg(target_os = "linux")]
++            executable: Self::executable_id(session.pid)?,
++        })
++    }
++
++    fn matches(&self, session: &AgentSession) -> bool {
++        self.pid == session.pid
++            && self.session_id == session.session_id
++            && self.agent_cli == session.agent_cli
++            && self.requested_at.elapsed().as_secs() < 2
+     }
+ }
+ 
+@@ -111,8 +163,8 @@
+     pub orphan_ports: Vec<OrphanPort>,
+     /// Transient status message shown in the footer (auto-clears after 3s).
+     pub status_msg: Option<(String, Instant)>,
+-    /// Kill confirmation: (selected_index, timestamp). Expires after 2s.
+-    kill_confirm: Option<(usize, Instant)>,
++    /// Session identity survives row reordering. Confirmation expires after 2s.
++    kill_confirm: Option<KillConfirmation>,
+     pub theme: Theme,
+     pub show_context: bool,
+     pub show_quota: bool,
+@@ -491,6 +543,23 @@
+         self.status_msg = Some((msg, Instant::now()));
+     }
+ 
++    pub(crate) fn socket_ids(&self) -> &crate::collector::process::SocketIds {
++        &self.collector.socket_ids
++    }
++
++    pub fn codex_hosts(
++        &self,
++    ) -> &std::collections::BTreeMap<u32, crate::collector::SharedCodexHost> {
++        &self.collector.codex_hosts
++    }
++
++    fn update_agent_aggregate(&mut self) {
++        self.agent_aggregate = AgentAggregate::from_sessions(&self.sessions);
++        for host in self.collector.codex_hosts.values() {
++            self.agent_aggregate.mem_mb = self.agent_aggregate.mem_mb.saturating_add(host.mem_mb);
++        }
++    }
++
+     /// Full refresh used by the TUI: collect monitored data, then generate and
+     /// retry session summaries. Equivalent to [`App::tick_no_summaries`] followed
+     /// by [`App::drain_and_retry_summaries`].
+@@ -510,7 +579,7 @@
+         self.orphan_ports = self.collector.orphan_ports.clone();
+         self.mcp_servers = self.collector.mcp_servers.clone();
+         self.host_metrics = self.host_sampler.sample();
+-        self.agent_aggregate = AgentAggregate::from_sessions(&self.sessions);
++        self.update_agent_aggregate();
+         if self.selected >= self.sessions.len() && !self.sessions.is_empty() {
+             self.selected = self.sessions.len() - 1;
+         }
+@@ -706,33 +775,84 @@
+         }
+     }
+ 
++    pub(crate) fn kill_prompt(&self) -> Option<String> {
++        let pending = self.kill_confirm.as_ref()?;
++        if !pending.matches(self.sessions.get(self.selected)?)
++            || !self.visible_indices().contains(&self.selected)
++        {
++            return None;
++        }
++        Some(format!("Press x again to kill: PID {}", pending.pid))
++    }
++
+     pub fn kill_selected(&mut self) {
+-        if self.sessions.is_empty() {
++        let pending = self.kill_confirm.take();
++        if !self.visible_indices().contains(&self.selected) {
+             return;
+         }
+-        let session = &self.sessions[self.selected];
+-        if matches!(session.status, SessionStatus::Done | SessionStatus::Unknown) {
++        let Some(session) = self.sessions.get(self.selected) else {
+             return;
++        };
++        if session.pid == 0
++            || matches!(session.status, SessionStatus::Done | SessionStatus::Unknown)
++        {
++            return;
++        }
++        if self.codex_hosts().contains_key(&session.pid) {
++            self.set_status("Cannot kill a shared Codex app-server".to_string());
++            return;
+         }
+ 
+         // Check if we have a pending confirmation for this exact session
+-        if let Some((idx, ts)) = self.kill_confirm.take() {
+-            if idx == self.selected && ts.elapsed().as_secs() < 2 {
++        if let Some(confirmation) = pending {
++            if confirmation.matches(session) {
+                 // Confirmed — verify PID still runs a killable agent before killing
+                 let pid = session.pid;
++                // A pidfd pins a process, not its current session. Refresh
++                // ownership on confirmation, even between scheduled ticks.
++                #[cfg(target_os = "linux")]
++                let rollout =
++                    (confirmation.agent_cli == "codex").then(|| confirmation.sole_rollout());
++                self.tick_no_summaries();
++                let current = self.sessions.get(self.selected).is_some_and(|s| {
++                    confirmation.matches(s)
++                        && !s.session_id.is_empty()
++                        && !matches!(s.status, SessionStatus::Done | SessionStatus::Unknown)
++                });
++                if !current
++                    || self.codex_hosts().contains_key(&pid)
++                    || !self.visible_indices().contains(&self.selected)
++                    || self.sessions.iter().filter(|s| s.pid == pid).count() != 1
++                {
++                    self.set_status("Session changed or unavailable. Stop cancelled.".into());
++                    return;
++                }
++                #[cfg(not(target_os = "linux"))]
+                 let verified = std::process::Command::new("ps")
+                     .args(["-p", &pid.to_string(), "-o", "command="])
+                     .output()
+                     .ok()
+                     .map(|output| {
+                         let cmd = String::from_utf8_lossy(&output.stdout).trim().to_string();
+-                        is_killable_agent_command(&cmd)
++                        is_killable_agent_command(&cmd, confirmation.agent_cli)
+                     })
+                     .unwrap_or(false);
++                #[cfg(target_os = "linux")]
++                let verified = rollout
++                    .is_none_or(|path| path.is_some() && confirmation.sole_rollout() == path)
++                    && std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
++                        .is_ok_and(|args| is_killable_agent_command(&args, confirmation.agent_cli))
++                    && KillConfirmation::executable_id(pid) == Some(confirmation.executable)
++                    && crate::collector::process_start_ticks(pid) == Some(confirmation.start_ticks);
+                 if !verified {
+                     self.set_status(format!("PID {} is no longer a known agent process", pid));
+                     return;
+                 }
++                #[cfg(target_os = "linux")]
++                if let Err(err) = confirmation.handle.signal(libc::SIGKILL) {
++                    self.set_status(format!("Could not stop PID {pid}: {err}"));
++                }
++                #[cfg(not(target_os = "linux"))]
+                 let _ = std::process::Command::new("kill")
+                     .args(["-9", &pid.to_string()])
+                     .output();
+@@ -742,44 +862,66 @@
+         }
+ 
+         // First press — ask for confirmation
+-        let name = self
+-            .summaries
+-            .get(&session.session_id)
+-            .cloned()
+-            .unwrap_or_else(|| format!("PID {}", session.pid));
+-        self.kill_confirm = Some((self.selected, Instant::now()));
+-        self.set_status(format!("Press x again to kill: {}", name));
++        self.kill_confirm = KillConfirmation::new(session);
++        if self.kill_confirm.is_none() {
++            self.set_status("Cannot verify agent process".to_string());
++        }
+     }
+ 
+     /// Kill all orphan port processes (Shift+X).
+     /// Does a fresh port scan and validates PID identity + port ownership
+     /// immediately before sending any signals to avoid PID reuse / stale cache issues.
+     pub fn kill_orphan_ports(&mut self) {
+-        use crate::collector::process::get_listening_ports;
+-
+         // Fresh port scan right now — don't rely on cached data
+-        let fresh_ports = get_listening_ports();
+-
++        self.kill_confirm = None;
++        let fresh_ports = self.collector.refresh_ports();
++        #[cfg(target_os = "linux")]
++        let processes = crate::collector::process::get_process_info();
++
++        // A worker can own multiple listeners. Verify any still-open tracked
++        // port, then attempt at most one signal per process.
++        let mut attempted = HashSet::new();
++        let mut failures: HashSet<_> = self.orphan_ports.iter().map(|o| o.pid).collect();
+         for orphan in &self.orphan_ports {
+             // 1. Verify PID still listens on the expected port
+             let still_listening = fresh_ports
+                 .get(&orphan.pid)
+                 .is_some_and(|ports| ports.contains(&orphan.port));
+-            if !still_listening {
++            if !still_listening || !attempted.insert(orphan.pid) {
+                 continue;
+             }
+             // 2. Verify PID still runs the expected command (full match, not substring)
+-            if let Ok(output) = std::process::Command::new("ps")
++            // Linux ps can rewrite newlines. Compare the original NUL-separated
++            // /proc argv and recheck ownership before signaling the pinned process.
++            #[cfg(target_os = "linux")]
++            let sent = self
++                .collector
++                .orphan_handle(orphan, &processes)
++                .is_some_and(|handle| handle.signal(libc::SIGTERM).is_ok());
++            #[cfg(not(target_os = "linux"))]
++            let sent = std::process::Command::new("ps")
+                 .args(["-p", &orphan.pid.to_string(), "-o", "command="])
+                 .output()
+-            {
+-                let current_cmd = String::from_utf8_lossy(&output.stdout).trim().to_string();
+-                if current_cmd == orphan.command {
+-                    let _ = std::process::Command::new("kill")
+-                        .args([&orphan.pid.to_string()])
+-                        .output();
+-                }
++                .is_ok_and(|output| {
++                    output.status.success()
++                        && self.collector.matches_tracked_command(
++                            orphan,
++                            String::from_utf8_lossy(&output.stdout).trim(),
++                        )
++                })
++                && std::process::Command::new("kill")
++                    .args([&orphan.pid.to_string()])
++                    .status()
++                    .is_ok_and(|status| status.success());
++            if sent {
++                failures.remove(&orphan.pid);
+             }
++        }
++        if !failures.is_empty() {
++            self.set_status(format!(
++                "Orphan cleanup failed for {} PID(s)",
++                failures.len()
++            ));
+         }
+         // Re-collect to reflect changes
+         self.tick();
+@@ -1001,15 +1143,13 @@
+     }
+ }
+ 
+-fn is_supported_agent_command(cmd: &str) -> bool {
+-    crate::collector::process::cmd_has_binary(cmd, "claude")
+-        || crate::collector::process::cmd_has_binary(cmd, "codex")
+-        || crate::collector::process::cmd_has_binary(cmd, "opencode")
+-}
+-
+-fn is_killable_agent_command(cmd: &str) -> bool {
+-    is_supported_agent_command(cmd)
+-        && !(crate::collector::process::cmd_has_binary(cmd, "codex") && cmd.contains(" app-server"))
++fn is_killable_agent_command(cmd: &str, agent_cli: &str) -> bool {
++    use crate::collector::process::{codex_mode, matches_agent, CodexMode};
++    match agent_cli {
++        "codex" => matches!(codex_mode(cmd), Some(CodexMode::Cli | CodexMode::Exec)),
++        "claude" | "opencode" => matches_agent(cmd, agent_cli),
++        _ => false,
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -1074,6 +1214,185 @@
+     }
+ 
+     #[test]
++    fn hidden_session_cannot_arm_or_confirm_kill() {
++        let mut app = App::new_with_config(Theme::default(), &[], Default::default());
++        let mut session = waiting_session("claude");
++        session.pid = std::process::id();
++        app.sessions.push(session);
++        app.kill_selected();
++        assert!(app.kill_confirm.is_some());
++        assert!(app.kill_prompt().is_some());
++        app.filter_text = "no-matching-session".into();
++        assert!(app.kill_prompt().is_none());
++        app.kill_selected();
++        assert!(app.kill_confirm.is_none());
++        app.kill_selected();
++        assert!(app.kill_confirm.is_none());
++    }
++
++    #[test]
++    fn kill_confirmation_follows_session_identity_and_expires() {
++        let mut first = waiting_session("claude");
++        first.pid = std::process::id();
++        first.session_id = "first".into();
++        let mut other = first.clone();
++        other.session_id = "second".into();
++        let mut confirmation = KillConfirmation::new(&first).unwrap();
++        let mut rows = [first, other];
++        rows.swap(0, 1);
++        assert!(!confirmation.matches(&rows[0]));
++        assert!(confirmation.matches(&rows[1]));
++        rows[0].session_id = "first".into();
++        rows[0].pid += 1;
++        assert!(!confirmation.matches(&rows[0]));
++        confirmation.requested_at -= std::time::Duration::from_secs(2);
++        assert!(!confirmation.matches(&rows[1]));
++    }
++
++    #[test]
++    fn direct_worker_lists_every_listener_once_and_keeps_first_port() {
++        use ratatui::{backend::TestBackend, Terminal};
++        let worker = crate::collector::process::ProcInfo {
++            pid: 991,
++            ppid: 990,
++            command: "node".into(),
++            rss_kb: 2048,
++            cpu_pct: 0.0,
++        };
++        let listeners = HashMap::from([(991, vec![4000, 3000, 4000])]);
++        for provider in ["codex", "claude", "opencode"] {
++            let mut app = App::new_with_config(Theme::default(), &[], Default::default());
++            let mut session = waiting_session(provider);
++            session.pid = 990;
++            session.session_id = "session1".into();
++            session.project_name = "demo".into();
++            session.children.push(worker.as_child(&listeners));
++            app.sessions.push(session);
++            let snapshot = app.to_snapshot(2000);
++            let children = &snapshot.sessions[0].children;
++            assert_eq!(children.len(), 1);
++            assert_eq!(children[0].port, Some(3000));
++            assert_eq!(children[0].ports, [3000, 4000]);
++            let mut terminal = Terminal::new(TestBackend::new(180, 55)).unwrap();
++            terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
++            let text = format!("{}", terminal.backend());
++            assert_eq!(text.matches("demo session1").count(), 2, "{text}");
++            assert!(text.contains(":3000 :4000"), "{text}");
++        }
++    }
++
++    #[test]
++    fn shared_host_is_counted_once_in_summary_and_ports() {
++        use ratatui::{backend::TestBackend, Terminal};
++        let mut app = App::new_with_config(Theme::default(), &[], Default::default());
++        let mut first = waiting_session("codex");
++        first.session_id = "session1".into();
++        first.pid = 987;
++        let mut second = first.clone();
++        second.session_id = "session2".into();
++        let mut claude = waiting_session("claude");
++        claude.mem_mb = 10;
++        app.sessions = vec![first, second, claude];
++        app.collector.codex_hosts.insert(
++            987,
++            crate::collector::SharedCodexHost {
++                pid: 987,
++                mem_mb: 77,
++                start_ticks: Some(12),
++                ports: std::collections::BTreeMap::from([(988, vec![3000, 4000])]),
++                children: vec![crate::model::ChildProcess {
++                    pid: 988,
++                    command: "node".into(),
++                    mem_kb: 2048,
++                    port: Some(3000),
++                    ports: vec![3000, 4000],
++                }],
++            },
++        );
++        app.selected = 0;
++        app.kill_selected();
++        assert!(app.kill_confirm.is_none());
++        assert!(app.status_msg.as_ref().unwrap().0.contains("shared Codex"));
++        // One listening socket inherited by a child. Both PIDs remain in
++        // the snapshot, but the port panel and hit testing count one row.
++        app.collector
++            .codex_hosts
++            .get_mut(&987)
++            .unwrap()
++            .ports
++            .insert(987, vec![3000]);
++        app.collector.socket_ids.insert((987, 3000), vec![70]);
++        app.collector.socket_ids.insert((988, 3000), vec![70]);
++        app.update_agent_aggregate();
++        let snapshot = app.to_snapshot(2000);
++        assert_eq!(snapshot.aggregate.mem_mb, 87);
++        assert_eq!(snapshot.codex_hosts[&987].children[0].pid, 988);
++        assert_eq!(snapshot.codex_hosts[&987].ports[&987], [3000]);
++        assert_eq!(snapshot.codex_hosts[&987].ports[&988], [3000, 4000]);
++        for selected in [0, 1] {
++            app.selected = selected;
++            let mut terminal = Terminal::new(TestBackend::new(180, 55)).unwrap();
++            terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
++            let text = format!("{}", terminal.backend());
++            assert!(text.contains("Shared Codex PID 987 (77M)"), "{text}");
++            assert!(text.contains("node"), "{text}");
++            assert_eq!(text.matches("Shared Codex 987").count(), 2, "{text}");
++            assert!(!text.contains("Shared Codex 987 ⚠"), "{text}");
++            assert!(text.contains(":3000 :4000"), "{text}");
++        }
++        // Distinct sockets on the same port still need a conflict warning.
++        app.collector.socket_ids.insert((988, 3000), vec![71]);
++        let mut terminal = Terminal::new(TestBackend::new(180, 55)).unwrap();
++        terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
++        let text = format!("{}", terminal.backend());
++        assert_eq!(text.matches("Shared Codex 987 ⚠").count(), 2, "{text}");
++        app.collector.socket_ids.insert((988, 3000), vec![70]);
++        app.sessions.retain(|session| session.agent_cli == "claude");
++        app.selected = 0;
++        app.orphan_ports.push(OrphanPort {
++            pid: 989,
++            port: 5000,
++            command: "node".into(),
++            project_name: "test".into(),
++        });
++        let mut terminal = Terminal::new(TestBackend::new(180, 55)).unwrap();
++        terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
++        let text = format!("{}", terminal.backend());
++        assert!(text.contains("Codex 987 · 77M"), "{text}");
++        let mut controls = 0;
++        for (row, line) in text.lines().enumerate() {
++            if let Some(col) = line
++                .find("Shared Codex 987")
++                .or_else(|| line.find("X to kill orphans"))
++            {
++                // TestBackend displays each row inside double quotes.
++                let x = line[..col].chars().count() as u16 - 1;
++                let target = crate::ui::click_target(
++                    &app,
++                    ratatui::layout::Rect::new(0, 0, 180, 55),
++                    x,
++                    row as u16,
++                );
++                assert_eq!(
++                    target == Some(crate::ui::ClickTarget::KillOrphanPorts),
++                    line.contains("X to kill orphans"),
++                    "{text}"
++                );
++                controls += 1;
++            }
++        }
++        assert_eq!(controls, 3, "{text}");
++        app.sessions.clear();
++        app.update_agent_aggregate();
++        assert_eq!(app.agent_aggregate.mem_mb, 77);
++        let mut terminal = Terminal::new(TestBackend::new(180, 55)).unwrap();
++        terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
++        let text = format!("{}", terminal.backend());
++        assert!(text.contains("Shared Codex PID 987"), "{text}");
++        assert!(text.contains("node"), "{text}");
++    }
++
++    #[test]
+     fn test_rate_limited_promotion_is_per_agent_cli() {
+         // Claude is saturated, Codex is not. Only the Claude session should
+         // be promoted.
+@@ -1103,18 +1422,44 @@
+ 
+     #[test]
+     fn supported_agent_command_accepts_opencode() {
+-        assert!(is_supported_agent_command("/usr/local/bin/claude"));
+-        assert!(is_supported_agent_command("codex --resume abc"));
+-        assert!(is_supported_agent_command("/opt/homebrew/bin/opencode"));
+-        assert!(!is_supported_agent_command("node server.js"));
++        assert!(is_killable_agent_command("/usr/local/bin/claude", "claude"));
++        assert!(is_killable_agent_command("codex --resume abc", "codex"));
++        assert!(is_killable_agent_command(
++            "/opt/homebrew/bin/opencode",
++            "opencode"
++        ));
++        assert!(!is_killable_agent_command("node server.js", "opencode"));
++    }
++
++    #[test]
++    fn kill_requires_the_selected_agent_in_executable_position() {
++        for name in ["codex", "claude", "opencode"] {
++            assert!(!is_killable_agent_command(
++                &format!("tail\0{name}\0-f\0"),
++                name
++            ));
++            assert!(is_killable_agent_command(
++                &format!("node\0/opt/A B/{name}\0"),
++                name
++            ));
++        }
++        assert!(!is_killable_agent_command("claude\0", "codex"));
++        assert!(!is_killable_agent_command("codex\0exec\0", "claude"));
++        assert!(!is_killable_agent_command("codex\0mcp-server\0", "codex"));
+     }
+ 
+     #[test]
+     fn killable_agent_command_rejects_codex_app_server() {
+-        assert!(is_killable_agent_command("codex --resume abc"));
+-        assert!(is_killable_agent_command("/usr/local/bin/claude"));
++        assert!(is_killable_agent_command(
++            "codex\0exec\0fix app-server handling\0",
++            "codex"
++        ));
+         assert!(!is_killable_agent_command(
+-            "/Applications/Codex.app/Contents/Resources/codex app-server --analytics-default-enabled"
++            "codex\0app-server\0--listen\0stdio://\0",
++            "codex"
+         ));
+-    }
+-}
++        assert!(!is_killable_agent_command(
++            "/Applications/Codex.app/Contents/Resources/codex app-server --analytics-default-enabled", "codex"
++        ));
++    }
++}
+--- a/src/collector/claude.rs
++++ b/src/collector/claude.rs
+@@ -1,6 +1,6 @@
+ use super::process::{self, ProcInfo};
+ use crate::model::{
+-    AgentSession, ChatMessage, ChatRole, ChildProcess, FileAccess, FileOp, LaunchSurface,
++    AgentSession, ChatMessage, ChatRole, FileAccess, FileOp, LaunchSurface,
+     SessionFile, SessionStatus, SubAgent, MAX_CHAT_MESSAGES, MAX_FILE_ACCESSES,
+ };
+ use serde_json::Value;
+@@ -603,14 +603,13 @@
+         // and an idle session can't get stuck Thinking because the
+         // tool_result skip means last_user only flips on real prompts.
+         let status = {
+-            let has_active_descendant =
+-                process::has_active_descendant(sf.pid, children_map, process_info, 5.0);
++            // MultiCollector applies descendant CPU after resolving nested agents.
+             // Non-empty current_task = latest assistant turn left a tool_use
+             // unanswered. Catches fast tools (`Bash rm ...`) that finish
+             // between CPU samples, so has_active_descendant alone misses them.
+             let pending_tool = !cached.current_task.is_empty();
+             let model_generating = cached.last_user_ts_ms > 0;
+-            if has_active_descendant || pending_tool || has_working_subagent {
++            if pending_tool || has_working_subagent {
+                 SessionStatus::Executing
+             } else if model_generating {
+                 SessionStatus::Thinking
+@@ -647,13 +646,7 @@
+                 continue;
+             }
+             if let Some(cproc) = process_info.get(&cpid) {
+-                let port = ports.get(&cpid).and_then(|v| v.first().copied());
+-                children.push(ChildProcess {
+-                    pid: cpid,
+-                    command: cproc.command.clone(),
+-                    mem_kb: cproc.rss_kb,
+-                    port,
+-                });
++                children.push(cproc.as_child(ports));
+             }
+             // Add grandchildren to the stack
+             if let Some(grandchildren) = children_map.get(&cpid) {
+--- a/src/collector/codex.rs
++++ b/src/collector/codex.rs
+@@ -1,12 +1,12 @@
+ use super::process::{self, ProcInfo};
+ use crate::model::{
+-    AgentSession, ChatMessage, ChatRole, ChildProcess, LaunchSurface, RateLimitInfo, SessionStatus,
++    AgentSession, ChatMessage, ChatRole, LaunchSurface, RateLimitInfo, SessionStatus,
+     ToolCall, MAX_CHAT_MESSAGES,
+ };
+ use serde_json::Value;
+ use std::collections::{HashMap, HashSet};
+ use std::fs;
+-use std::io::{BufRead, BufReader, Read};
++use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+ use std::path::{Path, PathBuf};
+ #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+ use std::process::Command;
+@@ -30,6 +30,7 @@
+     /// Latest rate limit info parsed from Codex JSONL token_count events.
+     pub last_rate_limit: Option<RateLimitInfo>,
+     desktop_recent_scanner: DesktopRecentRolloutScanner,
++    parsed: std::cell::RefCell<HashMap<PathBuf, CachedLog>>,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -112,11 +113,13 @@
+             sessions_dir: home.join(".codex").join("sessions"),
+             last_rate_limit: None,
+             desktop_recent_scanner: DesktopRecentRolloutScanner::new(),
++            parsed: Default::default(),
+         }
+     }
+ 
+     fn collect_sessions(&mut self, shared: &super::SharedProcessData) -> Vec<AgentSession> {
+         if !self.sessions_dir.exists() {
++            self.parsed.get_mut().clear();
+             self.last_rate_limit = None;
+             return vec![];
+         }
+@@ -337,6 +340,11 @@
+             }
+         }
+ 
++        // Keep only logs used this poll. A fixed-size FIFO would thrash on
++        // every tick once concurrent rollouts exceeded its capacity.
++        self.parsed
++            .get_mut()
++            .retain(|_, entry| std::mem::take(&mut entry.used));
+         sessions.sort_by_key(|s| std::cmp::Reverse(s.started_at));
+         sessions
+     }
+@@ -356,6 +364,10 @@
+     }
+ 
+     fn is_active_desktop_rollout(path: &Path, active_mtime_secs: u64) -> bool {
++        Self::is_active_rollout(path, active_mtime_secs, false)
++    }
++
++    fn is_active_rollout(path: &Path, active_mtime_secs: u64, held_open: bool) -> bool {
+         let Ok(meta) = fs::metadata(path) else {
+             return false;
+         };
+@@ -369,7 +381,32 @@
+             return false;
+         }
+ 
+-        parse_codex_jsonl(path).is_some_and(|result| result.is_codex_desktop())
++        // A damaged prefix must not hide an otherwise valid rollout. Bound
++        // both bytes and records even if the file never contains metadata.
++        let Ok(file) = fs::File::open(path) else {
++            return false;
++        };
++        let mut reader = BufReader::new(file).take(MAX_LINE_BYTES);
++        let mut line = Vec::new();
++        for _ in 0..64 {
++            line.clear();
++            if !matches!(reader.read_until(b'\n', &mut line), Ok(1..)) {
++                break;
++            }
++            let Ok(record) = serde_json::from_slice::<Value>(&line) else {
++                continue;
++            };
++            if record["type"] != "session_meta" {
++                continue;
++            }
++            let meta = &record["payload"];
++            if meta["source"].is_object() {
++                return false;
++            }
++            return meta["originator"] == "Codex Desktop"
++                || (held_open && meta["originator"] == "codex-tui" && meta["source"].is_string());
++        }
++        false
+     }
+ 
+     fn active_desktop_rollouts(
+@@ -397,7 +434,7 @@
+                 !seen_jsonl.contains(path)
+                     && !mcp_owned_rollouts.contains(path)
+                     && emitted.insert(path.clone())
+-                    && Self::is_active_desktop_rollout(path, active_mtime_secs)
++                    && Self::is_active_rollout(path, active_mtime_secs, true)
+             })
+             .collect()
+     }
+@@ -528,6 +565,51 @@
+         }
+     }
+ 
++    fn read_log(&self, path: &Path) -> Option<CodexJSONLResult> {
++        // Stat the open handle so a concurrent rename cannot pair one file's
++        // metadata with another file's parsed events.
++        let mut file = fs::File::open(path).ok()?;
++        let meta = file.metadata().ok()?;
++        let mut cache = self.parsed.borrow_mut();
++        if let Some(old) = cache.get_mut(path) {
++            if old.same_file(&meta) && old.unchanged(&meta) {
++                old.used = true;
++                return Some(old.state.result.clone());
++            }
++        }
++        // Never reuse a partially updated parser after I/O errors.
++        let mut state = match cache.remove(path) {
++            Some(old)
++                if old.same_file(&meta)
++                    && meta.len() > old.meta.len()
++                    && old.matches_boundary(&mut file).ok()?
++                    && old.state.header.as_ref()?.matches(&mut file).ok()? =>
++            {
++                old.state
++            }
++            _ => LogState::default(),
++        };
++        let end = meta.len();
++        file.seek(SeekFrom::Start(state.offset)).ok()?;
++        let remaining = end - state.offset;
++        read_events(&mut state, BufReader::new((&mut file).take(remaining))).ok()?;
++        if state.result.session_id.is_empty() {
++            return None;
++        }
++        let boundary = CachedLog::boundary(&mut file, end).ok()?;
++        let result = state.result.clone();
++        cache.insert(
++            path.to_owned(),
++            CachedLog {
++                meta,
++                boundary,
++                used: true,
++                state,
++            },
++        );
++        Some(result)
++    }
++
+     fn load_session_with_rate_limit(
+         &self,
+         process_ctx: CodexProcessContext,
+@@ -536,7 +618,7 @@
+         children_map: &HashMap<u32, Vec<u32>>,
+         ports: &HashMap<u32, Vec<u16>>,
+     ) -> Option<(AgentSession, Option<RateLimitInfo>)> {
+-        let result = parse_codex_jsonl(jsonl_path)?;
++        let result = self.read_log(jsonl_path)?;
+ 
+         let proc = process_ctx.pid.and_then(|p| process_info.get(&p));
+         let mem_mb = if process_ctx.owns_process_tree {
+@@ -562,18 +644,13 @@
+             SessionStatus::Unknown
+         } else if !pid_alive || (process_ctx.is_exec && result.task_complete) {
+             SessionStatus::Done
++        } else if result.pending_since_ms > 0 {
++            SessionStatus::Executing
++        } else if result.model_generating {
++            SessionStatus::Thinking
+         } else {
+-            let has_active_child = process_ctx.owns_process_tree
+-                && process_ctx.pid.is_some_and(|p| {
+-                    process::has_active_descendant(p, children_map, process_info, 5.0)
+-                });
+-            if has_active_child || result.pending_since_ms > 0 {
+-                SessionStatus::Executing
+-            } else if result.model_generating {
+-                SessionStatus::Thinking
+-            } else {
+-                SessionStatus::Waiting
+-            }
++            // MultiCollector applies descendant CPU after resolving nested agents.
++            SessionStatus::Waiting
+         };
+ 
+         // Current task from last tool use
+@@ -609,13 +686,7 @@
+                     continue;
+                 }
+                 if let Some(cproc) = process_info.get(&cpid) {
+-                    let port = ports.get(&cpid).and_then(|v| v.first().copied());
+-                    children.push(ChildProcess {
+-                        pid: cpid,
+-                        command: cproc.command.clone(),
+-                        mem_kb: cproc.rss_kb,
+-                        port,
+-                    });
++                    children.push(cproc.as_child(ports));
+                 }
+                 if let Some(grandchildren) = children_map.get(&cpid) {
+                     stack.extend(grandchildren);
+@@ -685,15 +756,21 @@
+         mcp_server_pids: &HashSet<u32>,
+     ) -> Vec<(u32, bool)> {
+         let mut pids = Vec::new();
++        let mut wrappers = HashSet::new();
+         for (pid, info) in process_info {
+             if mcp_server_pids.contains(pid) {
+                 continue;
+             }
+-            let cmd = &info.command;
+-            let is_exec = cmd.contains(" exec");
+-            let is_codex = process::cmd_has_binary(cmd, "codex");
+-            if is_codex && !cmd.contains(" app-server") && !cmd.contains("grep") {
+-                pids.push((*pid, is_exec));
++            let Some(cmd) = info.codex_command() else {
++                continue;
++            };
++            if let Some(mode) = process::codex_mode(&cmd) {
++                if mode != process::CodexMode::AppServer {
++                    if !process::cmd_first_token_has_binary(&cmd, "codex") {
++                        wrappers.insert(*pid);
++                    }
++                    pids.push((*pid, mode == process::CodexMode::Exec));
++                }
+             }
+         }
+ 
+@@ -704,15 +781,10 @@
+         // to a different recent JSONL file and historical sessions look live.
+         let candidates = pids.clone();
+         pids.retain(|(pid, _)| {
+-            process::cmd_first_token_has_binary(
+-                process_info
+-                    .get(pid)
+-                    .map(|info| info.command.as_str())
+-                    .unwrap_or_default(),
+-                "codex",
+-            ) || !candidates.iter().any(|(other_pid, _)| {
+-                *other_pid != *pid && process::is_descendant_of(*other_pid, *pid, process_info)
+-            })
++            !wrappers.contains(pid)
++                || !candidates.iter().any(|(other_pid, _)| {
++                    *other_pid != *pid && process::is_descendant_of(*other_pid, *pid, process_info)
++                })
+         });
+ 
+         pids
+@@ -729,11 +801,7 @@
+             if mcp_server_pids.contains(pid) {
+                 continue;
+             }
+-            let cmd = &info.command;
+-            if process::cmd_has_binary(cmd, "codex")
+-                && cmd.contains(" app-server")
+-                && !cmd.contains("grep")
+-            {
++            if info.codex_mode() == Some(process::CodexMode::AppServer) {
+                 pids.push(*pid);
+             }
+         }
+@@ -863,6 +931,7 @@
+ }
+ 
+ /// Parsed result from a Codex rollout JSONL file.
++#[derive(Clone)]
+ struct CodexJSONLResult {
+     session_id: String,
+     cwd: String,
+@@ -903,10 +972,88 @@
+     thinking_since_ms: u64,
+ }
+ 
+-impl CodexJSONLResult {
+-    fn is_codex_desktop(&self) -> bool {
+-        self.originator == "Codex Desktop"
+-    }
++const MAX_LINE_BYTES: u64 = 10 * 1024 * 1024;
++
++struct CachedLog {
++    meta: fs::Metadata,
++    boundary: Vec<u8>,
++    used: bool,
++    state: LogState,
++}
++
++impl CachedLog {
++    #[cfg(unix)]
++    fn same_file(&self, meta: &fs::Metadata) -> bool {
++        use std::os::unix::fs::MetadataExt;
++        self.meta.dev() == meta.dev() && self.meta.ino() == meta.ino()
++    }
++
++    #[cfg(not(unix))]
++    fn same_file(&self, _: &fs::Metadata) -> bool {
++        false
++    }
++
++    fn unchanged(&self, meta: &fs::Metadata) -> bool {
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::MetadataExt;
++            if (self.meta.ctime(), self.meta.ctime_nsec()) != (meta.ctime(), meta.ctime_nsec()) {
++                return false;
++            }
++        }
++        self.meta.len() == meta.len() && self.meta.modified().ok() == meta.modified().ok()
++    }
++
++    // Catch common truncate-and-regrow cases without rereading the transcript.
++    fn boundary(file: &mut fs::File, end: u64) -> std::io::Result<Vec<u8>> {
++        let start = end.saturating_sub(256);
++        let mut bytes = vec![0; (end - start) as usize];
++        file.seek(SeekFrom::Start(start))?;
++        file.read_exact(&mut bytes)?;
++        Ok(bytes)
++    }
++
++    fn matches_boundary(&self, file: &mut fs::File) -> std::io::Result<bool> {
++        Ok(Self::boundary(file, self.meta.len())? == self.boundary)
++    }
++}
++
++// An in-place rewrite can preserve the old tail, especially for similar
++// sessions. Validate the original metadata record before resuming the parser.
++struct LogHeader {
++    start: u64,
++    len: usize,
++    fingerprint: u64,
++}
++
++impl LogHeader {
++    fn fingerprint(bytes: &[u8]) -> u64 {
++        use std::hash::{DefaultHasher, Hasher};
++        let mut hash = DefaultHasher::new();
++        hash.write(bytes);
++        hash.finish()
++    }
++
++    fn matches(&self, file: &mut fs::File) -> std::io::Result<bool> {
++        file.seek(SeekFrom::Start(self.start))?;
++        let mut bytes = vec![0; self.len];
++        file.read_exact(&mut bytes)?;
++        Ok(Self::fingerprint(&bytes) == self.fingerprint)
++    }
++}
++
++#[derive(Default)]
++struct LogState {
++    offset: u64,
++    header: Option<LogHeader>,
++    skipping_oversize: bool,
++    result: CodexJSONLResult,
++    call_indices: HashMap<String, usize>,
++    call_starts: HashMap<String, u64>,
++    call_names: HashMap<String, String>,
++    write_stdin_targets: HashMap<String, String>,
++    running_exec_by_session: HashMap<String, String>,
++    pending_tasks: Vec<(String, String)>,
+ }
+ 
+ fn event_timestamp_ms(val: &Value) -> Option<u64> {
+@@ -1024,6 +1171,15 @@
+         .any(|line| line.trim_start().starts_with("Process exited"))
+ }
+ 
++fn finished_tool_duration(start_ms: u64, end_ms: u64) -> u64 {
++    // The timeline reserves zero for in-flight calls. Use its smallest
++    // completed duration for missing, reversed or equal timestamps.
++    if start_ms == 0 {
++        return 1;
++    }
++    end_ms.saturating_sub(start_ms).max(1)
++}
++
+ fn close_codex_tool_call(
+     call_id: &str,
+     end_ms: u64,
+@@ -1035,7 +1191,7 @@
+     if let Some(start_ms) = call_starts.remove(call_id) {
+         if let Some(idx) = call_indices.get(call_id).copied() {
+             if let Some(tool_call) = tool_calls.get_mut(idx) {
+-                tool_call.duration_ms = end_ms.saturating_sub(start_ms);
++                tool_call.duration_ms = finished_tool_duration(start_ms, end_ms);
+             }
+         }
+     }
+@@ -1053,72 +1209,96 @@
+ /// - event_msg.task_complete: session done
+ /// - response_item (function_call): current tool use
+ /// - turn_context: model, effort
++#[cfg(test)]
+ fn parse_codex_jsonl(path: &Path) -> Option<CodexJSONLResult> {
+-    let file = fs::File::open(path).ok()?;
+-    let mut reader = BufReader::new(file);
+-
+-    let mut result = CodexJSONLResult {
+-        session_id: String::new(),
+-        cwd: String::new(),
+-        originator: String::new(),
+-        started_at: 0,
+-        model: String::from("-"),
+-        effort: String::new(),
+-        version: String::new(),
+-        git_branch: String::new(),
+-        context_window: 0,
+-        turn_count: 0,
+-        current_task: String::new(),
+-        task_complete: false,
+-        model_generating: false,
+-        last_activity: std::time::UNIX_EPOCH,
+-        initial_prompt: String::new(),
+-        chat_messages: Vec::new(),
+-        total_input: 0,
+-        total_output: 0,
+-        total_cache_read: 0,
+-        last_context_tokens: 0,
+-        token_history: Vec::new(),
+-        rate_limit: None,
+-        tool_calls: Vec::new(),
+-        pending_since_ms: 0,
+-        thinking_since_ms: 0,
+-    };
+-    let mut call_indices: HashMap<String, usize> = HashMap::new();
+-    let mut call_starts: HashMap<String, u64> = HashMap::new();
+-    let mut call_names: HashMap<String, String> = HashMap::new();
+-    let mut write_stdin_targets: HashMap<String, String> = HashMap::new();
+-    let mut running_exec_by_session: HashMap<String, String> = HashMap::new();
+-    let mut pending_tasks: Vec<(String, String)> = Vec::new();
+-
+-    // Match Claude transcript cap: a malformed/hostile line beyond this size
+-    // aborts the scan to prevent OOM. take(MAX+1) physically bounds the read.
+-    const MAX_LINE_BYTES: usize = 10 * 1024 * 1024;
+-    let mut line_buf = String::new();
++    CodexCollector::new().read_log(path)
++}
++
++impl Default for CodexJSONLResult {
++    fn default() -> Self {
++        Self {
++            session_id: String::new(),
++            cwd: String::new(),
++            originator: String::new(),
++            started_at: 0,
++            model: String::from("-"),
++            effort: String::new(),
++            version: String::new(),
++            git_branch: String::new(),
++            context_window: 0,
++            turn_count: 0,
++            current_task: String::new(),
++            task_complete: false,
++            model_generating: false,
++            last_activity: std::time::UNIX_EPOCH,
++            initial_prompt: String::new(),
++            chat_messages: Vec::new(),
++            total_input: 0,
++            total_output: 0,
++            total_cache_read: 0,
++            last_context_tokens: 0,
++            token_history: Vec::new(),
++            rate_limit: None,
++            tool_calls: Vec::new(),
++            pending_since_ms: 0,
++            thinking_since_ms: 0,
++        }
++    }
++}
++
++fn read_events(state: &mut LogState, mut reader: impl BufRead) -> std::io::Result<()> {
++    let LogState {
++        offset,
++        header,
++        skipping_oversize,
++        result,
++        call_indices,
++        call_starts,
++        call_names,
++        write_stdin_targets,
++        running_exec_by_session,
++        pending_tasks,
++    } = state;
++
++    // Bound the allocation for each record, including ones split across polls.
++    let mut line_buf = Vec::new();
+     loop {
++        if *skipping_oversize {
++            let buf = reader.fill_buf()?;
++            if buf.is_empty() {
++                break;
++            }
++            let newline = buf.iter().position(|&b| b == b'\n');
++            let skipped = newline.map_or(buf.len(), |i| i + 1);
++            reader.consume(skipped);
++            *offset += skipped as u64;
++            *skipping_oversize = newline.is_none();
++            continue;
++        }
+         line_buf.clear();
+-        match reader
++        let n = reader
+             .by_ref()
+-            .take(MAX_LINE_BYTES as u64 + 1)
+-            .read_line(&mut line_buf)
+-        {
+-            Ok(0) => break,
+-            Ok(_) => {}
+-            Err(_) => break,
+-        }
+-        // Cap hit without a newline — skip this file's remainder.
+-        if line_buf.len() > MAX_LINE_BYTES && !line_buf.ends_with('\n') {
++            .take(MAX_LINE_BYTES + 1)
++            .read_until(b'\n', &mut line_buf)?;
++        if n == 0 {
+             break;
+         }
+-        let line = line_buf.trim();
+-        if line.is_empty() {
++        if n as u64 > MAX_LINE_BYTES && !line_buf.ends_with(b"\n") {
++            *offset += n as u64;
++            *skipping_oversize = true;
+             continue;
+         }
+-
+-        let val: Value = match serde_json::from_str(line) {
++        let val = match serde_json::from_slice::<Value>(&line_buf) {
+             Ok(v) => v,
+-            Err(_) => continue, // partial line at EOF or malformed
++            // Replay partial records (including split UTF-8) from their start
++            // on the next append. Never skip or double count a complete record.
++            Err(_) if !line_buf.ends_with(b"\n") => break,
++            Err(_) => {
++                *offset += n as u64;
++                continue;
++            }
+         };
++        *offset += n as u64;
+ 
+         // Update last_activity from timestamp
+         if let Some(ts_str) = val["timestamp"].as_str() {
+@@ -1133,6 +1313,13 @@
+ 
+         match val["type"].as_str() {
+             Some("session_meta") => {
++                if header.is_none() {
++                    *header = Some(LogHeader {
++                        start: *offset - n as u64,
++                        len: n,
++                        fingerprint: LogHeader::fingerprint(&line_buf),
++                    });
++                }
+                 let payload = &val["payload"];
+                 if let Some(id) = payload["id"].as_str() {
+                     result.session_id = id.to_string();
+@@ -1162,6 +1349,7 @@
+                 let payload = &val["payload"];
+                 match payload["type"].as_str() {
+                     Some("task_started") => {
++                        result.task_complete = false;
+                         if let Some(cw) = payload["model_context_window"].as_u64() {
+                             result.context_window = cw;
+                         }
+@@ -1261,10 +1449,24 @@
+                             );
+                         }
+                     }
+-                    Some("task_complete") => {
+-                        result.task_complete = true;
++                    Some(end @ ("task_complete" | "turn_aborted")) => {
++                        result.task_complete = end == "task_complete";
+                         result.model_generating = false;
+                         result.thinking_since_ms = 0;
++                        // Missing or oversized tool outputs cannot keep a finished
++                        // turn busy. Live processes are tracked independently.
++                        let end_ms = event_timestamp_ms(&val).unwrap_or(0);
++                        for (id, start_ms) in call_starts.drain() {
++                            if let Some(&idx) = call_indices.get(&id) {
++                                result.tool_calls[idx].duration_ms =
++                                    finished_tool_duration(start_ms, end_ms);
++                            }
++                        }
++                        pending_tasks.clear();
++                        call_indices.clear();
++                        call_names.clear();
++                        write_stdin_targets.clear();
++                        running_exec_by_session.clear();
+                     }
+                     Some(event_type) if event_type.ends_with("_end") => {
+                         if let Some(call_id) = payload["call_id"].as_str() {
+@@ -1273,9 +1475,9 @@
+                                 call_id,
+                                 end_ms,
+                                 &mut result.tool_calls,
+-                                &call_indices,
+-                                &mut call_starts,
+-                                &mut pending_tasks,
++                                call_indices,
++                                call_starts,
++                                pending_tasks,
+                             );
+                         }
+                     }
+@@ -1341,9 +1543,9 @@
+                                         call_id,
+                                         end_ms,
+                                         &mut result.tool_calls,
+-                                        &call_indices,
+-                                        &mut call_starts,
+-                                        &mut pending_tasks,
++                                        call_indices,
++                                        call_starts,
++                                        pending_tasks,
+                                     );
+                                 }
+                             }
+@@ -1352,9 +1554,9 @@
+                                     call_id,
+                                     end_ms,
+                                     &mut result.tool_calls,
+-                                    &call_indices,
+-                                    &mut call_starts,
+-                                    &mut pending_tasks,
++                                    call_indices,
++                                    call_starts,
++                                    pending_tasks,
+                                 );
+                                 if output_reports_process_exit(output) {
+                                     if let Some(exec_call_id) =
+@@ -1366,9 +1568,9 @@
+                                             &exec_call_id,
+                                             end_ms,
+                                             &mut result.tool_calls,
+-                                            &call_indices,
+-                                            &mut call_starts,
+-                                            &mut pending_tasks,
++                                            call_indices,
++                                            call_starts,
++                                            pending_tasks,
+                                         );
+                                     }
+                                 }
+@@ -1378,9 +1580,9 @@
+                                     call_id,
+                                     end_ms,
+                                     &mut result.tool_calls,
+-                                    &call_indices,
+-                                    &mut call_starts,
+-                                    &mut pending_tasks,
++                                    call_indices,
++                                    call_starts,
++                                    pending_tasks,
+                                 );
+                             }
+                         }
+@@ -1406,10 +1608,6 @@
+         }
+     }
+ 
+-    if result.session_id.is_empty() {
+-        return None;
+-    }
+-
+     result.current_task = pending_tasks
+         .last()
+         .map(|(_, task)| task.clone())
+@@ -1419,7 +1617,12 @@
+         result.thinking_since_ms = 0;
+     }
+ 
+-    Some(result)
++    // Keep only outstanding calls between polls.
++    call_names.retain(|id, _| call_starts.contains_key(id));
++    call_indices.retain(|id, _| call_starts.contains_key(id));
++    write_stdin_targets.retain(|id, _| call_starts.contains_key(id));
++    running_exec_by_session.retain(|_, id| call_starts.contains_key(id));
++    Ok(())
+ }
+ 
+ fn is_account_level_codex_rate_limit(rate_limits: &Value) -> bool {
+@@ -1521,6 +1724,19 @@
+         );
+ 
+         assert_eq!(pids, vec![(30, false)]);
++    }
++
++    #[test]
++    #[cfg(target_os = "linux")]
++    fn nested_codex_preserves_direct_executables_with_spaces_and_skips_wrappers() {
++        let tree = HashMap::from([
++            (10, proc_info(10, 1, "/opt/My Tools/bin/codex\0resume\0")),
++            (11, proc_info(11, 10, "node\0/opt/My Tools/bin/codex\0")),
++            (12, proc_info(12, 11, "codex\0exec\0task\0")),
++        ]);
++        let mut pids = CodexCollector::find_codex_pids_from_shared(&tree, &HashSet::new());
++        pids.sort_unstable();
++        assert_eq!(pids, [(10, false), (12, true)]);
+     }
+ 
+     #[test]
+@@ -1586,6 +1802,482 @@
+         let pids = CodexCollector::find_codex_desktop_pids_from_shared(&process_info, &mcp);
+ 
+         assert_eq!(pids, vec![40]);
++    }
++
++    #[test]
++    fn cli_daemon_requires_open_rollout_and_excludes_subagents() {
++        let mut f = tempfile::NamedTempFile::new().unwrap();
++        let data = serde_json::json!({"type":"session_meta","payload":{"originator":"codex-tui","source":"vscode"}});
++        write_lines(&mut f, &[&data.to_string()]);
++        assert!(CodexCollector::is_active_rollout(f.path(), 60, true));
++        assert!(!CodexCollector::is_active_rollout(f.path(), 60, false));
++        let mut child = data.clone();
++        child["payload"]["source"] = serde_json::json!({"subagent":{}});
++        write_jsonl(f.path(), &[&child.to_string()]);
++        assert!(!CodexCollector::is_active_rollout(f.path(), 60, true));
++        child["payload"]["originator"] = serde_json::json!("Codex Desktop");
++        write_jsonl(f.path(), &[&child.to_string()]);
++        assert!(!CodexCollector::is_active_rollout(f.path(), 60, true));
++        assert!(!CodexCollector::is_active_desktop_rollout(f.path(), 60));
++    }
++
++    #[test]
++    fn cached_session_refreshes_on_append_and_replacement() {
++        let c = CodexCollector::new();
++        let mut f = tempfile::NamedTempFile::new().unwrap();
++        write_lines(&mut f, &[SESSION_META]);
++        assert_eq!(c.read_log(f.path()).unwrap().session_id, "sess-123");
++        write_lines(
++            &mut f,
++            &[r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#],
++        );
++        assert!(c.read_log(f.path()).unwrap().task_complete);
++        let mut replacement = tempfile::NamedTempFile::new_in(f.path().parent().unwrap()).unwrap();
++        let data = fs::read_to_string(f.path())
++            .unwrap()
++            .replace("sess-123", "sess-456");
++        replacement.write_all(data.as_bytes()).unwrap();
++        let modified = f.as_file().metadata().unwrap().modified().unwrap();
++        set_modified(replacement.path(), modified);
++        fs::rename(replacement.path(), f.path()).unwrap();
++        assert_eq!(c.read_log(f.path()).unwrap().session_id, "sess-456");
++        write_jsonl(f.path(), &[DESKTOP_SESSION_META]);
++        let reset = c.read_log(f.path()).unwrap();
++        assert_eq!(reset.session_id, "desktop-123");
++        assert!(!reset.task_complete);
++    }
++
++    #[test]
++    fn header_tolerates_damaged_prefix_but_has_a_record_limit() {
++        let f = tempfile::NamedTempFile::new().unwrap();
++        write_jsonl(f.path(), &["", "broken", "{}", DESKTOP_SESSION_META]);
++        assert!(CodexCollector::is_active_desktop_rollout(f.path(), 60));
++        fs::write(
++            f.path(),
++            format!("{}{}", "\n".repeat(64), DESKTOP_SESSION_META),
++        )
++        .unwrap();
++        assert!(!CodexCollector::is_active_desktop_rollout(f.path(), 60));
++    }
++
++    #[test]
++    fn large_log_reads_each_append_and_replays_incomplete_records_once() {
++        let c = CodexCollector::new();
++        let mut f = tempfile::NamedTempFile::new().unwrap();
++        write_lines(&mut f, &[SESSION_META]);
++        for _ in 0..8 {
++            writeln!(f, "{}", " ".repeat(1024 * 1024)).unwrap();
++        }
++        let prompt = r#"{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}"#;
++        write_lines(&mut f, &[prompt]);
++        assert!(c.read_log(f.path()).unwrap().model_generating);
++        let offset = f.as_file().metadata().unwrap().len();
++        let reply = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"ok ✓\"}}\n";
++        let split = reply.find('✓').unwrap() + 1;
++        f.write_all(&reply.as_bytes()[..split]).unwrap();
++        assert!(c.read_log(f.path()).unwrap().model_generating);
++        assert_eq!(c.parsed.borrow()[f.path()].state.offset, offset);
++        f.write_all(&reply.as_bytes()[split..]).unwrap();
++        let tokens = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":42},"last_token_usage":{"input_tokens":42}}}}"#;
++        write_lines(&mut f, &[tokens]);
++        let result = c.read_log(f.path()).unwrap();
++        assert_eq!(result.total_input, 42);
++        assert_eq!(result.turn_count, 1);
++        assert!(!result.model_generating);
++        write_lines(&mut f, &[prompt]);
++        let latest = c.read_log(f.path()).unwrap();
++        assert!(latest.model_generating);
++        assert_eq!(latest.turn_count, 1);
++        assert_eq!(latest.token_history, vec![42]);
++    }
++
++    #[test]
++    fn oversized_record_does_not_hide_later_events() {
++        let c = CodexCollector::new();
++        let mut f = tempfile::NamedTempFile::new().unwrap();
++        write_lines(&mut f, &[SESSION_META]);
++        let oversized = "a".repeat(MAX_LINE_BYTES as usize + 1);
++        let reply = r#"{"type":"event_msg","payload":{"type":"agent_message","message":"done"}}"#;
++        write_lines(&mut f, &[&oversized, reply]);
++        assert_eq!(c.read_log(f.path()).unwrap().turn_count, 1);
++
++        f.write_all(oversized.as_bytes()).unwrap();
++        assert_eq!(c.read_log(f.path()).unwrap().turn_count, 1);
++        let cache = c.parsed.borrow();
++        assert!(cache[f.path()].state.skipping_oversize);
++        assert_eq!(
++            cache[f.path()].state.offset,
++            f.as_file().metadata().unwrap().len()
++        );
++        drop(cache);
++        // A JSON-looking suffix is still part of the oversized record.
++        write_lines(&mut f, &[reply, reply]);
++        assert_eq!(c.read_log(f.path()).unwrap().turn_count, 2);
++        assert!(!c.parsed.borrow()[f.path()].state.skipping_oversize);
++    }
++
++    #[test]
++    fn turn_end_closes_only_outstanding_timeline_entries_before_next_poll() {
++        for end in ["task_complete", "turn_aborted"] {
++            let c = CodexCollector::new();
++            let mut f = tempfile::NamedTempFile::new().unwrap();
++            let call = r#"{"type":"response_item","timestamp":"2026-03-28T15:01:06Z","payload":{"type":"function_call","name":"exec_command","call_id":"c"}}"#;
++            let output = r#"{"type":"response_item","timestamp":"2026-03-28T15:01:07Z","payload":{"type":"function_call_output","call_id":"c"}}"#;
++            let pending = call.replace("\"c\"", "\"d\"");
++            write_lines(&mut f, &[SESSION_META, call, output, &pending]);
++            assert_ne!(c.read_log(f.path()).unwrap().pending_since_ms, 0);
++            let event = serde_json::json!({"type":"event_msg","timestamp":"2026-03-28T15:01:09Z","payload":{"type":end}});
++            write_lines(&mut f, &[&event.to_string()]);
++            assert_eq!(c.read_log(f.path()).unwrap().pending_since_ms, 0);
++            write_lines(
++                &mut f,
++                &[
++                    r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
++                    call,
++                ],
++            );
++            let next = c.read_log(f.path()).unwrap();
++            assert_ne!(next.pending_since_ms, 0);
++            let durations: Vec<_> = next.tool_calls.iter().map(|t| t.duration_ms).collect();
++            assert_eq!(durations, [1000, 3000, 0]);
++        }
++    }
++
++    #[test]
++    fn interrupted_turn_clears_thinking_and_pending_tools_across_polls() {
++        let c = CodexCollector::new();
++        let mut f = tempfile::NamedTempFile::new().unwrap();
++        let prompt = r#"{"type":"event_msg","timestamp":"2026-03-28T15:01:05Z","payload":{"type":"user_message","message":"hi"}}"#;
++        let call = r#"{"type":"response_item","timestamp":"2026-03-28T15:01:06Z","payload":{"type":"function_call","name":"exec_command","call_id":"c"}}"#;
++        let abort =
++            r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#;
++        write_lines(&mut f, &[SESSION_META, prompt]);
++        assert!(c.read_log(f.path()).unwrap().model_generating);
++        write_lines(&mut f, &[abort]);
++        let interrupted = c.read_log(f.path()).unwrap();
++        assert!(!interrupted.model_generating);
++        assert_eq!(interrupted.thinking_since_ms, 0);
++        write_lines(&mut f, &[prompt, call]);
++        assert_ne!(c.read_log(f.path()).unwrap().pending_since_ms, 0);
++        write_lines(&mut f, &[abort]);
++        let stopped = c.read_log(f.path()).unwrap();
++        assert_eq!(stopped.tool_calls[0].duration_ms, 1);
++        assert_eq!(stopped.pending_since_ms, 0);
++        assert!(stopped.current_task.is_empty());
++        assert!(!stopped.task_complete);
++        write_lines(&mut f, &[prompt]);
++        assert!(c.read_log(f.path()).unwrap().model_generating);
++    }
++
++    #[test]
++    fn completed_turn_clears_pending_tool_after_oversized_output() {
++        let c = CodexCollector::new();
++        let mut f = tempfile::NamedTempFile::new().unwrap();
++        let call = r#"{"type":"response_item","timestamp":"2026-03-28T15:01:06Z","payload":{"type":"function_call","name":"example_tool","call_id":"c"}}"#;
++        let output = format!(
++            r#"{{"type":"response_item","payload":{{"type":"function_call_output","call_id":"c","output":"{}"}}}}"#,
++            "x".repeat(MAX_LINE_BYTES as usize)
++        );
++        write_lines(&mut f, &[SESSION_META, call, &output]);
++        assert_ne!(c.read_log(f.path()).unwrap().pending_since_ms, 0);
++        write_lines(
++            &mut f,
++            &[r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#],
++        );
++        let done = c.read_log(f.path()).unwrap();
++        assert!(done.task_complete);
++        assert_eq!(done.pending_since_ms, 0);
++        assert!(done.current_task.is_empty());
++        assert_eq!(done.tool_calls.len(), 1);
++        write_lines(
++            &mut f,
++            &[
++                r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
++                call,
++            ],
++        );
++        let next = c.read_log(f.path()).unwrap();
++        assert!(!next.task_complete);
++        assert_ne!(next.pending_since_ms, 0);
++        assert_eq!(next.tool_calls.len(), 2);
++        assert_eq!(next.tool_calls[0].duration_ms, 1);
++        assert_eq!(next.tool_calls[1].duration_ms, 0);
++    }
++
++    #[test]
++    fn growing_rewrite_with_matching_tail_invalidates_header() {
++        let c = CodexCollector::new();
++        let f = tempfile::NamedTempFile::new().unwrap();
++        let padding = " ".repeat(512);
++        let reply = r#"{"type":"event_msg","payload":{"type":"agent_message"}}"#;
++        write_jsonl(f.path(), &["broken", SESSION_META, &padding]);
++        assert_eq!(c.read_log(f.path()).unwrap().session_id, "sess-123");
++        let replacement = SESSION_META.replace("sess-123", "sess-456");
++        write_jsonl(f.path(), &["broken", &replacement, &padding, reply]);
++        let result = c.read_log(f.path()).unwrap();
++        assert_eq!(result.session_id, "sess-456");
++        assert_eq!(result.turn_count, 1);
++    }
++
++    #[test]
++    fn tool_process_survives_incremental_polls_until_stdin_reports_exit() {
++        let c = CodexCollector::new();
++        let mut f = tempfile::NamedTempFile::new().unwrap();
++        write_lines(
++            &mut f,
++            &[
++                SESSION_META,
++                r#"{"type":"response_item","timestamp":"2026-03-28T15:01:06Z","payload":{"type":"function_call","name":"exec_command","call_id":"c"}}"#,
++            ],
++        );
++        assert_ne!(c.read_log(f.path()).unwrap().pending_since_ms, 0);
++        write_lines(
++            &mut f,
++            &[
++                r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"Process running with session ID 12\n"}}"#,
++            ],
++        );
++        assert_ne!(c.read_log(f.path()).unwrap().pending_since_ms, 0);
++        write_lines(
++            &mut f,
++            &[
++                r#"{"type":"response_item","timestamp":"2026-03-28T15:01:08Z","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":12}","call_id":"d"}}"#,
++            ],
++        );
++        assert_eq!(c.read_log(f.path()).unwrap().tool_calls.len(), 2);
++        write_lines(
++            &mut f,
++            &[
++                r#"{"type":"response_item","timestamp":"2026-03-28T15:01:09Z","payload":{"type":"function_call_output","call_id":"d","output":"Process exited with code 0\n"}}"#,
++            ],
++        );
++        let result = c.read_log(f.path()).unwrap();
++        assert_eq!(result.pending_since_ms, 0);
++        assert_eq!(result.tool_calls[0].duration_ms, 3000);
++        assert_eq!(result.tool_calls[1].duration_ms, 1000);
++        assert!(c.parsed.borrow()[f.path()].state.call_indices.is_empty());
++    }
++
++    #[test]
++    fn orphan_cleanup_requires_verified_loss_of_agent_ancestry() {
++        let mut tree = HashMap::from([
++            (10, proc_info(10, 1, "codex")),
++            (11, proc_info(11, 10, "sh")),
++            (12, proc_info(12, 11, "node")),
++        ]);
++        let unowned = super::super::unowned_listener;
++        assert!(!unowned(12, 10, &tree));
++        tree.remove(&10);
++        assert!(!unowned(12, 10, &tree));
++        tree.insert(11, proc_info(11, 1, "claude"));
++        assert!(!unowned(12, 10, &tree));
++        tree.insert(11, proc_info(11, 12, "sh"));
++        assert!(!unowned(12, 10, &tree));
++        tree.insert(11, proc_info(11, 1, "sh"));
++        assert!(unowned(12, 10, &tree));
++        tree.remove(&11);
++        assert!(!unowned(12, 10, &tree));
++    }
++
++    #[test]
++    fn nested_listeners_and_cpu_follow_nearest_agent_in_both_session_orders() {
++        let mut f = tempfile::NamedTempFile::new().unwrap();
++        write_lines(&mut f, &[SESSION_META]);
++        let collector = CodexCollector::new();
++        let mut processes = HashMap::from([
++            (10, proc_info(10, 1, "codex")),
++            (11, proc_info(11, 10, "sh")),
++            (12, proc_info(12, 11, "node")),
++            (20, proc_info(20, 11, "codex")),
++            (21, proc_info(21, 20, "sh")),
++            (22, proc_info(22, 21, "node")),
++        ]);
++        processes.get_mut(&20).unwrap().cpu_pct = 12.0;
++        processes.get_mut(&22).unwrap().cpu_pct = 65.0;
++        let shared = super::super::SharedProcessData {
++            children_map: process::get_children_map(&processes),
++            process_info: processes,
++            ports: HashMap::from([(12, vec![3000]), (22, vec![4000])]),
++            slow_tick: false,
++            mcp_server_pids: HashSet::new(),
++            mcp_owned_rollouts: HashSet::new(),
++            mcp_suppress: true,
++            desktop_rollout_fd_map: HashMap::new(),
++        };
++        let session = |pid| {
++            collector
++                .load_session_with_rate_limit(
++                    owned_process(pid),
++                    f.path(),
++                    &shared.process_info,
++                    &shared.children_map,
++                    &shared.ports,
++                )
++                .unwrap()
++                .0
++        };
++        let refresh = |sessions: &mut [AgentSession]| {
++            super::super::MultiCollector::with_hidden(&[]).refresh_workers(&shared, sessions, &[]);
++        };
++        for order in [[10, 20], [20, 10]] {
++            let mut sessions = order.map(session);
++            refresh(&mut sessions);
++            for s in sessions {
++                let ports: Vec<_> = s.children.iter().filter_map(|c| c.port).collect();
++                if s.pid == 10 {
++                    assert_eq!(s.status, SessionStatus::Waiting);
++                    assert_eq!(s.current_tasks, ["waiting for input"]);
++                    assert_eq!(ports, [3000]);
++                    assert!(s.children.iter().any(|c| c.pid == 20));
++                    assert!(!s.children.iter().any(|c| c.pid == 21));
++                } else {
++                    assert_eq!(s.status, SessionStatus::Executing);
++                    assert_eq!(s.current_tasks, ["thinking..."]);
++                    assert_eq!(ports, [4000]);
++                }
++            }
++        }
++        let mut remaining = [session(10)];
++        refresh(&mut remaining);
++        assert_eq!(remaining[0].status, SessionStatus::Executing);
++        assert!(remaining[0].children.iter().any(|c| c.port == Some(4000)));
++        let mut nested = [session(10), session(20)];
++        nested[1].children.clear();
++        nested[0].agent_cli = "claude";
++        nested[0].status = SessionStatus::Thinking;
++        refresh(&mut nested);
++        assert_eq!(nested[0].status, SessionStatus::Thinking);
++        assert_eq!(nested[1].status, SessionStatus::Waiting);
++        let mut opencode = [session(10)];
++        opencode[0].agent_cli = "opencode";
++        refresh(&mut opencode);
++        assert_eq!(opencode[0].status, SessionStatus::Thinking);
++    }
++
++    #[test]
++    fn nested_daemon_keeps_its_own_listeners_and_hides_arguments_from_parent() {
++        let mut shared = super::super::SharedProcessData {
++            process_info: HashMap::from([
++                (10, proc_info(10, 1, "claude")),
++                (11, proc_info(11, 10, "sh")),
++                (12, proc_info(12, 11, "node")),
++                (20, proc_info(20, 11, "codex app-server")),
++                (21, proc_info(21, 20, "node --token secret")),
++            ]),
++            children_map: HashMap::new(),
++            ports: HashMap::from([(21, vec![3000, 4000])]),
++            slow_tick: false,
++            mcp_server_pids: HashSet::new(),
++            mcp_owned_rollouts: HashSet::new(),
++            mcp_suppress: true,
++            desktop_rollout_fd_map: HashMap::new(),
++        };
++        shared.children_map = process::get_children_map(&shared.process_info);
++        shared.detach_codex_hosts(&[20]);
++        assert_eq!(shared.children_map[&10], [11]);
++        assert_eq!(shared.children_map[&11], [12]);
++        let hosts =
++            super::super::codex_hosts(&shared, &[], &[20], &Default::default(), |_| Some(10));
++        assert!(!hosts[&20].children[0].command.contains("secret"));
++        assert_eq!(hosts[&20].ports[&21], [3000, 4000]);
++    }
++
++    #[test]
++    fn shared_daemon_keeps_all_live_logs_and_accounts_for_processes_once() {
++        let root = tempfile::tempdir().unwrap();
++        let mut c = CodexCollector::new();
++        c.sessions_dir = root.path().to_path_buf();
++        let paths: Vec<_> = (0..15).map(|i| {
++            let path = root.path().join(format!("rollout-{i}.jsonl"));
++            let hdr = serde_json::json!({"type":"session_meta","payload":{"id":i.to_string(),"originator":"codex-tui","source":"vscode"}});
++            write_jsonl(&path, &["", "broken", &hdr.to_string()]);
++            path
++        }).collect();
++        let mut host = proc_info(99, 1, "codex app-server");
++        host.rss_kb = 77 * 1024;
++        let mut shared = super::super::SharedProcessData {
++            process_info: HashMap::from([
++                (99, host),
++                (100, proc_info(100, 99, "sh")),
++                (101, proc_info(101, 100, "/bin/node --token secret")),
++            ]),
++            children_map: HashMap::from([(99, vec![100]), (100, vec![101])]),
++            ports: HashMap::from([(101, vec![4000, 3000, 4000])]),
++            slow_tick: false,
++            mcp_server_pids: HashSet::new(),
++            mcp_owned_rollouts: HashSet::new(),
++            mcp_suppress: true,
++            desktop_rollout_fd_map: HashMap::from([(99, paths)]),
++        };
++        for _ in 0..2 {
++            let sessions = c.collect_sessions(&shared);
++            assert_eq!(sessions.len(), 15);
++            assert_eq!(c.parsed.borrow().len(), 15);
++            let hosts =
++                super::super::codex_hosts(&shared, &sessions, &[99], &Default::default(), |_| {
++                    Some(10)
++                });
++            assert_eq!(hosts.len(), 1);
++            let host = &hosts[&99];
++            assert_eq!(host.mem_mb, 77);
++            assert_eq!(host.children.len(), 2);
++            assert_eq!(host.children[0].port, Some(3000));
++            assert!(!host.children[0].command.contains("secret"));
++            assert_eq!(host.ports[&101], [3000, 4000]);
++            assert!(sessions
++                .iter()
++                .all(|s| s.mem_mb == 0 && s.children.is_empty()));
++        }
++        shared
++            .desktop_rollout_fd_map
++            .get_mut(&99)
++            .unwrap()
++            .truncate(1);
++        assert_eq!(c.collect_sessions(&shared).len(), 1);
++        assert_eq!(c.parsed.borrow().len(), 1);
++        let hosts = super::super::codex_hosts(
++            &shared,
++            &c.collect_sessions(&shared),
++            &[99],
++            &Default::default(),
++            |_| Some(10),
++        );
++        shared.desktop_rollout_fd_map.clear();
++        assert!(c.collect_sessions(&shared).is_empty());
++        assert!(c.parsed.borrow().is_empty());
++        shared.process_info.get_mut(&99).unwrap().rss_kb = 42 * 1024;
++        shared.ports.insert(101, vec![8080]);
++        let idle = super::super::codex_hosts(&shared, &[], &[99], &hosts, |_| Some(10));
++        assert_eq!(idle[&99].mem_mb, 42);
++        assert_eq!(idle[&99].ports[&101], [8080]);
++        assert_eq!(idle[&99].children.len(), 2);
++        let cold =
++            super::super::codex_hosts(&shared, &[], &[99], &Default::default(), |_| Some(11));
++        assert_eq!(cold[&99].ports[&101], [8080]);
++        assert_eq!(cold[&99].children.len(), 2);
++        shared.ports.clear();
++        shared.ports.insert(99, vec![9222, 9000, 9222]);
++        let standalone =
++            super::super::codex_hosts(&shared, &[], &[99], &Default::default(), |_| Some(11));
++        assert_eq!(standalone[&99].ports[&99], [9000, 9222]);
++        assert_eq!(standalone[&99].children.len(), 2);
++        shared.ports.clear();
++        let workers =
++            super::super::codex_hosts(&shared, &[], &[99], &Default::default(), |_| Some(11));
++        assert!(workers[&99].ports.is_empty());
++        assert_eq!(workers[&99].children.len(), 2);
++        shared.children_map.clear();
++        assert!(
++            super::super::codex_hosts(&shared, &[], &[99], &Default::default(), |_| Some(11))
++                .is_empty()
++        );
++        let retained = super::super::codex_hosts(&shared, &[], &[99], &idle, |_| Some(10));
++        assert!(retained[&99].ports.is_empty());
++        // Missing identity, PID reuse and daemon exit all end retention.
++        for start in [None, Some(11)] {
++            assert!(super::super::codex_hosts(&shared, &[], &[99], &idle, |_| start).is_empty());
++        }
++        assert!(super::super::codex_hosts(&shared, &[], &[], &idle, |_| Some(10)).is_empty());
+     }
+ 
+     #[test]
+@@ -1760,6 +2452,7 @@
+             sessions_dir: sessions.path().to_path_buf(),
+             last_rate_limit: None,
+             desktop_recent_scanner: DesktopRecentRolloutScanner::new(),
++            parsed: Default::default(),
+         };
+         let mut shared = super::super::SharedProcessData {
+             process_info: HashMap::new(),
+--- a/src/collector/mcp.rs
++++ b/src/collector/mcp.rs
+@@ -38,7 +38,7 @@
+ 
+ /// One running MCP server process. Currently only `codex mcp-server`;
+ /// other MCP server flavors can be added by extending the detection in
+-/// `is_codex_mcp_server`.
++/// `ProcInfo::codex_mode`.
+ #[derive(Clone, Debug)]
+ pub struct McpServer {
+     pub pid: u32,
+@@ -101,7 +101,7 @@
+ pub fn detect(process_info: &HashMap<u32, ProcInfo>) -> McpDetection {
+     let server_candidates: Vec<&ProcInfo> = process_info
+         .values()
+-        .filter(|info| is_codex_mcp_server(&info.command))
++        .filter(|info| info.codex_mode() == Some(process::CodexMode::McpServer))
+         .collect();
+ 
+     if server_candidates.is_empty() {
+@@ -147,14 +147,6 @@
+         server_pids,
+         owned_rollouts,
+     }
+-}
+-
+-/// True when `cmd` is a `codex mcp-server [...]` invocation.
+-fn is_codex_mcp_server(cmd: &str) -> bool {
+-    process::cmd_has_binary(cmd, "codex")
+-        && cmd.contains("mcp-server")
+-        && !cmd.contains("grep")
+-        && !cmd.contains("app-server")
+ }
+ 
+ /// Pick the parent CLI name from the parent's command line, returning
+--- a/src/collector/mod.rs
++++ b/src/collector/mod.rs
+@@ -155,9 +155,92 @@
+ }
+ 
+ impl SharedProcessData {
++    fn update_worker_activity(&self, sessions: &mut [AgentSession], roots: &HashSet<u32>) {
++        // Only now can CPU indicate activity. A nested agent remains visible
++        // to its launcher, but its own CPU and its workers belong to it alone.
++        for session in sessions {
++            if !matches!(
++                session.status,
++                SessionStatus::Waiting | SessionStatus::Thinking
++            ) || !session.children.iter().any(|child| {
++                !roots.contains(&child.pid)
++                    && self
++                        .process_info
++                        .get(&child.pid)
++                        .is_some_and(|p| p.cpu_pct > 5.0)
++            }) {
++                continue;
++            }
++            if session.status == SessionStatus::Waiting
++                && session.current_tasks == ["waiting for input"]
++            {
++                session.current_tasks[0] = "thinking...".into();
++            }
++            session.status = match session.agent_cli {
++                "opencode" => SessionStatus::Thinking,
++                _ => SessionStatus::Executing,
++            };
++        }
++    }
++
++    /// Collectors traverse entire subtrees. Keep each worker under the closest
++    /// live agent before rendering, socket deduplication and orphan tracking.
++    fn retain_owned_workers(&self, sessions: &mut [AgentSession], roots: &HashSet<u32>) {
++        if roots.len() < 2
++            || !sessions
++                .iter()
++                .any(|s| s.children.iter().any(|c| roots.contains(&c.pid)))
++        {
++            return;
++        }
++        let mut owners = HashMap::new();
++        let mut stack = Vec::new();
++        for &root in roots {
++            stack.push(root);
++            while let Some(pid) = stack.pop() {
++                for &child in self.children_map.get(&pid).into_iter().flatten() {
++                    if let std::collections::hash_map::Entry::Vacant(slot) = owners.entry(child) {
++                        slot.insert(root);
++                        // Keep the nested agent visible to its launcher. Its
++                        // descendants belong to the nested agent itself.
++                        if !roots.contains(&child) {
++                            stack.push(child);
++                        }
++                    }
++                }
++            }
++        }
++        for session in sessions {
++            session.children.retain(|child| {
++                owners
++                    .get(&child.pid)
++                    .is_none_or(|&owner| owner == session.pid)
++            });
++        }
++    }
++
++    /// Keep a shared server's subtree out of its launcher's session, including
++    /// the launcher's CPU heuristic, command previews and orphan tracking.
++    fn detach_codex_hosts(&mut self, pids: &[u32]) {
++        for &pid in pids {
++            if let Some(host) = self.process_info.get(&pid) {
++                if let Some(siblings) = self.children_map.get_mut(&host.ppid) {
++                    siblings.retain(|&child| child != pid);
++                }
++            }
++        }
++    }
++
+     /// Fetch process info every tick, but reuse cached ports when `cached_ports` is provided.
+     pub fn fetch(cached_ports: Option<&HashMap<u32, Vec<u16>>>, slow_tick: bool) -> Self {
+-        let process_info = process::get_process_info();
++        Self::from_process_info(process::get_process_info(), cached_ports, slow_tick)
++    }
++
++    fn from_process_info(
++        process_info: HashMap<u32, process::ProcInfo>,
++        cached_ports: Option<&HashMap<u32, Vec<u16>>>,
++        slow_tick: bool,
++    ) -> Self {
+         let children_map = process::get_children_map(&process_info);
+         let ports = match cached_ports {
+             Some(p) => p.clone(),
+@@ -177,11 +260,101 @@
+ }
+ 
+ /// Info about a child process that owns an open port, tracked for orphan detection.
+-#[derive(Clone)]
+ struct TrackedPortChild {
+-    port: u16,
+-    command: String,
++    owner_pid: u32,
++    #[cfg(target_os = "linux")]
++    owner_handle: Option<Arc<process::PidFd>>,
++    #[cfg(target_os = "linux")]
++    owner_session: String,
++    ports: Vec<u16>,
++    label: String,
++    // Keep the full command private for cleanup. Only the label may leave this collector.
++    expected_command: String,
+     project_name: String,
++    #[cfg(target_os = "linux")]
++    handle: Option<process::PidFd>,
++}
++
++impl TrackedPortChild {
++    #[cfg(target_os = "linux")]
++    fn keep_during_gap(
++        &mut self,
++        session: &AgentSession,
++        shared: &SharedProcessData,
++        pid: u32,
++    ) -> bool {
++        self.owner_pid == session.pid
++            && self.owner_session == session.session_id
++            && self
++                .owner_handle
++                .as_ref()
++                .is_some_and(|h| h.signal(0).is_ok())
++            && shared
++                .process_info
++                .get(&pid)
++                .is_some_and(|info| self.refresh_ports(info, &shared.ports))
++    }
++
++    /// Only a pinned worker with unchanged argv can acquire new tracked ports.
++    /// Keep its identity across a gap between closing and reopening listeners.
++    fn refresh_ports(&mut self, info: &process::ProcInfo, ports: &HashMap<u32, Vec<u16>>) -> bool {
++        #[cfg(target_os = "linux")]
++        if self.handle.as_ref().is_some_and(|h| h.signal(0).is_ok())
++            && info.verified_argv().as_ref() == Some(&self.expected_command)
++        {
++            self.ports = info.listening_ports(ports);
++            return true;
++        }
++        let listeners = ports.get(&info.pid);
++        self.ports
++            .retain(|p| listeners.is_some_and(|ports| ports.contains(p)));
++        false
++    }
++
++    fn is_orphan(&self, pid: u32, processes: &HashMap<u32, process::ProcInfo>) -> bool {
++        // A launcher may exit while its agent keeps using a detached server.
++        // Even a missing /proc entry is insufficient proof of exit on Linux.
++        #[cfg(target_os = "linux")]
++        if !self
++            .owner_handle
++            .as_ref()
++            .is_some_and(|owner| owner.has_exited())
++        {
++            return false;
++        }
++        unowned_listener(pid, self.owner_pid, processes)
++    }
++}
++
++// A closed transcript is not evidence that the agent exited. Require a
++// complete ancestry chain with no agent owner, both on refresh and before
++// cleanup. A missing process or a cycle leaves ownership unresolved.
++fn unowned_listener(
++    mut pid: u32,
++    owner_pid: u32,
++    processes: &HashMap<u32, process::ProcInfo>,
++) -> bool {
++    if owner_pid == 0 || processes.contains_key(&owner_pid) {
++        return false;
++    }
++    let mut seen = HashSet::new();
++    while seen.insert(pid) {
++        let Some(info) = processes.get(&pid) else {
++            return false;
++        };
++        if pid == owner_pid
++            || ["claude", "codex", "opencode"]
++                .iter()
++                .any(|name| process::cmd_has_binary(&info.command, name))
++        {
++            return false;
++        }
++        if info.ppid <= 1 {
++            return info.ppid != owner_pid;
++        }
++        pid = info.ppid;
++    }
++    false
+ }
+ 
+ struct DesktopRolloutScanResult {
+@@ -282,12 +455,154 @@
+     }
+ }
+ 
++/// Display-only history. Shared listeners never enter the orphan cleanup map.
++#[cfg(target_os = "linux")]
++struct SharedListener {
++    host_pid: u32,
++    host_start: u64,
++    handle: process::PidFd,
++    expected_command: String,
++}
++
++/// A shared app-server owns the process tree. No single thread owns its RSS,
++/// children or ports, and a thread going idle must never orphan a server.
++#[derive(Clone, Debug, serde::Serialize)]
++pub struct SharedCodexHost {
++    pub pid: u32,
++    pub mem_mb: u64,
++    pub children: Vec<crate::model::ChildProcess>,
++    /// All listening TCP ports by host or child PID. ChildProcess.port remains the
++    /// first port for consumers of the original snapshot format.
++    pub ports: std::collections::BTreeMap<u32, Vec<u16>>,
++    #[serde(skip)]
++    pub(crate) start_ticks: Option<u64>,
++}
++
++impl SharedCodexHost {
++    fn worker_order(child: &crate::model::ChildProcess) -> (bool, std::cmp::Reverse<u64>, u32) {
++        (
++            child.port.is_none(),
++            std::cmp::Reverse(child.mem_kb),
++            child.pid,
++        )
++    }
++
++    pub(crate) fn port_label(&self, pid: u32) -> String {
++        self.ports
++            .get(&pid)
++            .into_iter()
++            .flatten()
++            .map(|port| format!(" :{port}"))
++            .collect()
++    }
++}
++
++#[cfg(target_os = "linux")]
++pub(crate) fn process_start_ticks(pid: u32) -> Option<u64> {
++    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
++    // Field 22, counted from the state after the final ')' of comm.
++    stat.rsplit_once(')')?
++        .1
++        .split_whitespace()
++        .nth(19)?
++        .parse()
++        .ok()
++}
++
++#[cfg(not(target_os = "linux"))]
++fn process_start_ticks(_: u32) -> Option<u64> {
++    None
++}
++
++fn codex_hosts(
++    shared: &SharedProcessData,
++    sessions: &[AgentSession],
++    desktop_pids: &[u32],
++    previous: &std::collections::BTreeMap<u32, SharedCodexHost>,
++    start_time: impl Fn(u32) -> Option<u64>,
++) -> std::collections::BTreeMap<u32, SharedCodexHost> {
++    let mut hosts = std::collections::BTreeMap::new();
++    let active: HashSet<_> = sessions
++        .iter()
++        .filter(|s| s.agent_cli == "codex")
++        .map(|s| s.pid)
++        .collect();
++    let mut visited: HashSet<_> = sessions.iter().map(|s| s.pid).collect();
++    visited.extend(
++        sessions
++            .iter()
++            .flat_map(|s| s.children.iter().map(|c| c.pid)),
++    );
++    // Refresh all resources from the current process snapshot. A known
++    // app-server can outlive every active rollout and still run dev servers.
++    visited.extend(desktop_pids.iter().copied());
++    for &pid in desktop_pids {
++        let start_ticks = start_time(pid);
++        let same_host = start_ticks.is_some()
++            && previous
++                .get(&pid)
++                .is_some_and(|old| old.start_ticks == start_ticks);
++        let owns_rollout =
++            active.contains(&pid) && shared.desktop_rollout_fd_map.contains_key(&pid);
++        let Some(host) = shared.process_info.get(&pid) else {
++            continue;
++        };
++        let mut ports = std::collections::BTreeMap::new();
++        let listeners = host.listening_ports(&shared.ports);
++        if !listeners.is_empty() {
++            ports.insert(pid, listeners);
++        }
++        let mut children = Vec::new();
++        let mut stack = shared.children_map.get(&pid).cloned().unwrap_or_default();
++        while let Some(child) = stack.pop() {
++            if !visited.insert(child) {
++                continue;
++            }
++            if let Some(proc) = shared.process_info.get(&child) {
++                // Command arguments can include prompts and credentials.
++                let worker = proc.as_child(&shared.ports);
++                if !worker.ports.is_empty() {
++                    ports.insert(child, worker.ports.clone());
++                }
++                children.push(worker);
++            }
++            if let Some(descendants) = shared.children_map.get(&child) {
++                stack.extend(descendants);
++            }
++        }
++        // A fresh monitor has no history. A listening host or descendant is live
++        // evidence even when every rollout has aged out or closed.
++        // Builds and other local workers may never open a listening socket.
++        if !same_host && !owns_rollout && ports.is_empty() && children.is_empty() {
++            continue;
++        }
++        children.sort_by_key(SharedCodexHost::worker_order);
++        hosts.insert(
++            pid,
++            SharedCodexHost {
++                pid,
++                mem_mb: host.rss_kb / 1024,
++                children,
++                ports,
++                start_ticks,
++            },
++        );
++    }
++    hosts
++}
++
+ /// Aggregates sessions from multiple collectors (Claude, Codex, etc.)
+ pub struct MultiCollector {
++    #[cfg(target_os = "linux")]
++    cpu_history: process::CpuHistory,
+     collectors: Vec<Box<dyn AgentCollector>>,
++    pub(crate) codex_hosts: std::collections::BTreeMap<u32, SharedCodexHost>,
++    #[cfg(target_os = "linux")]
++    shared_listeners: HashMap<u32, SharedListener>,
+     codex_enabled: bool,
+     tick_count: u32,
+     cached_ports: HashMap<u32, Vec<u16>>,
++    pub(crate) socket_ids: process::SocketIds,
+     /// PID set snapshot from last port scan — invalidate cache when PIDs change.
+     cached_port_pids: Vec<u32>,
+     cached_git: HashMap<String, (u32, u32)>,
+@@ -337,10 +652,16 @@
+         }
+         let codex_enabled = !is_hidden("codex");
+         Self {
++            #[cfg(target_os = "linux")]
++            cpu_history: Default::default(),
+             collectors,
++            codex_hosts: Default::default(),
++            #[cfg(target_os = "linux")]
++            shared_listeners: HashMap::new(),
+             codex_enabled,
+             tick_count: SLOW_POLL_INTERVAL, // trigger on first tick
+             cached_ports: HashMap::new(),
++            socket_ids: Default::default(),
+             cached_port_pids: Vec::new(),
+             cached_git: HashMap::new(),
+             tracked_port_children: HashMap::new(),
+@@ -355,6 +676,32 @@
+         self.mcp_suppress = on;
+     }
+ 
++    pub(crate) fn matches_tracked_command(&self, orphan: &OrphanPort, command: &str) -> bool {
++        self.tracked_port_children
++            .get(&orphan.pid)
++            .is_some_and(|tracked| {
++                tracked.ports.contains(&orphan.port)
++                    && tracked.label == orphan.command
++                    && !command.is_empty()
++                    && tracked.expected_command == command
++            })
++    }
++
++    #[cfg(target_os = "linux")]
++    pub(crate) fn orphan_handle(
++        &self,
++        orphan: &OrphanPort,
++        processes: &HashMap<u32, process::ProcInfo>,
++    ) -> Option<&process::PidFd> {
++        let tracked = self.tracked_port_children.get(&orphan.pid)?;
++        let argv = processes.get(&orphan.pid)?.verified_argv()?;
++        if !self.matches_tracked_command(orphan, &argv) || !tracked.is_orphan(orphan.pid, processes)
++        {
++            return None;
++        }
++        tracked.handle.as_ref()
++    }
++
+     /// Collect rate limit info from all registered collectors.
+     pub fn agent_rate_limits(&self) -> Vec<RateLimitInfo> {
+         self.collectors
+@@ -371,6 +718,15 @@
+             .collect()
+     }
+ 
++    pub(crate) fn refresh_ports(&mut self) -> HashMap<u32, Vec<u16>> {
++        #[cfg(target_os = "linux")]
++        let ports = process::scan_listeners(&mut self.socket_ids);
++        #[cfg(not(target_os = "linux"))]
++        let ports = process::get_listening_ports();
++        self.cached_ports = ports.clone();
++        ports
++    }
++
+     pub fn collect(&mut self) -> Vec<AgentSession> {
+         let slow_tick = self.tick_count >= SLOW_POLL_INTERVAL;
+         if slow_tick {
+@@ -379,19 +735,23 @@
+         self.tick_count += 1;
+ 
+         // Ports: refresh on slow tick or when the PID set changes (PID reuse safety)
++        #[cfg(target_os = "linux")]
++        let fresh_process = SharedProcessData::from_process_info(
++            self.cpu_history.sample(),
++            Some(&self.cached_ports),
++            slow_tick,
++        );
++        #[cfg(not(target_os = "linux"))]
+         let fresh_process = SharedProcessData::fetch(Some(&self.cached_ports), slow_tick);
+         let mut current_pids: Vec<u32> = fresh_process.process_info.keys().copied().collect();
+         current_pids.sort_unstable();
+         let pids_changed = current_pids != self.cached_port_pids;
+ 
+-        let mut shared = if slow_tick || pids_changed {
+-            let s = SharedProcessData::fetch(None, slow_tick);
+-            self.cached_ports = s.ports.clone();
++        let mut shared = fresh_process;
++        if slow_tick || pids_changed {
++            shared.ports = self.refresh_ports();
+             self.cached_port_pids = current_pids;
+-            s
+-        } else {
+-            fresh_process
+-        };
++        }
+ 
+         // Detect MCP servers and stash the suppression sets in `shared`
+         // so CodexCollector can avoid double-counting their rollouts.
+@@ -403,12 +763,20 @@
+             shared.mcp_owned_rollouts = detection.owned_rollouts;
+         }
+ 
++        let mut desktop_pids = CodexCollector::find_codex_desktop_pids_from_shared(
++            &shared.process_info,
++            &shared.mcp_server_pids,
++        );
++        shared.detach_codex_hosts(&desktop_pids);
+         if self.codex_enabled {
+-            let desktop_pids = CodexCollector::find_codex_desktop_pids_from_shared(
+-                &shared.process_info,
+-                &shared.mcp_server_pids,
+-            );
+-            shared.desktop_rollout_fd_map = self.desktop_rollout_scanner.update(&desktop_pids);
++            // Linux reads /proc directly. Include open sessions on the first frame and in --json.
++            shared.desktop_rollout_fd_map = if cfg!(target_os = "linux") {
++                mcp::map_pid_to_rollouts(&desktop_pids)
++            } else {
++                self.desktop_rollout_scanner.update(&desktop_pids)
++            };
++        } else {
++            desktop_pids.clear();
+         }
+ 
+         let mut all = Vec::new();
+@@ -443,21 +811,147 @@
+         // Hide dead sessions: Codex uses pid==0 sentinel, Claude is filtered in collect().
+         all.retain(|s| !matches!(s.status, SessionStatus::Done));
+         all.sort_by_key(|s| std::cmp::Reverse(s.started_at));
++        self.refresh_workers(&shared, &mut all, &desktop_pids);
++        all
++    }
++
++    #[cfg(target_os = "linux")]
++    fn refresh_shared_listeners(
++        &mut self,
++        shared: &SharedProcessData,
++        roots: &HashSet<u32>,
++        live_child_pids: &HashSet<u32>,
++    ) {
++        // A current process tree takes priority over an old association.
++        // Keep verified entries through listener gaps, including before detach.
++        self.shared_listeners.retain(|pid, listener| {
++            let Some(host) = self.codex_hosts.get_mut(&listener.host_pid) else {
++                return false;
++            };
++            if host.start_ticks != Some(listener.host_start) || roots.contains(pid) {
++                return false;
++            }
++            let Some(info) = shared.process_info.get(pid) else {
++                return false;
++            };
++            if listener.handle.signal(0).is_err()
++                || info.verified_argv().as_ref() != Some(&listener.expected_command)
++            {
++                return false;
++            }
++            if live_child_pids.contains(pid) {
++                return host.children.iter().any(|child| child.pid == *pid);
++            }
++            let child = info.as_child(&shared.ports);
++            if !child.ports.is_empty() {
++                host.ports.insert(*pid, child.ports.clone());
++            }
++            let key = SharedCodexHost::worker_order(&child);
++            let pos = host
++                .children
++                .partition_point(|c| SharedCodexHost::worker_order(c) < key);
++            host.children.insert(pos, child);
++            true
++        });
++        for host in self.codex_hosts.values() {
++            let Some(host_start) = host.start_ticks else {
++                continue;
++            };
++            for &pid in host.ports.keys() {
++                if pid == host.pid || !live_child_pids.contains(&pid) {
++                    continue;
++                }
++                let std::collections::hash_map::Entry::Vacant(slot) =
++                    self.shared_listeners.entry(pid)
++                else {
++                    continue;
++                };
++                let Some(info) = shared.process_info.get(&pid) else {
++                    continue;
++                };
++                if let (Ok(handle), Some(expected_command)) =
++                    (process::PidFd::open(pid), info.verified_argv())
++                {
++                    slot.insert(SharedListener {
++                        host_pid: host.pid,
++                        host_start,
++                        handle,
++                        expected_command,
++                    });
++                }
++            }
++        }
++    }
++
++    fn refresh_workers(
++        &mut self,
++        shared: &SharedProcessData,
++        all: &mut [AgentSession],
++        desktop_pids: &[u32],
++    ) {
++        let roots: HashSet<_> = all.iter().map(|s| s.pid).filter(|&pid| pid != 0).collect();
++        shared.retain_owned_workers(all, &roots);
++        self.codex_hosts = codex_hosts(
++            shared,
++            all,
++            desktop_pids,
++            &self.codex_hosts,
++            process_start_ticks,
++        );
+ 
+         // --- Orphan port detection ---
+         // 1. Update tracked port children from live sessions
+-        let mut live_child_pids = std::collections::HashSet::new();
+-        for s in &all {
++        // Shared children are visible but never become kill candidates based
++        // on a disappearing rollout. We cannot prove which thread owns them.
++        let mut live_child_pids: HashSet<u32> = self
++            .codex_hosts
++            .values()
++            .flat_map(|host| {
++                std::iter::once(host.pid).chain(host.children.iter().map(|child| child.pid))
++            })
++            .collect();
++        self.tracked_port_children
++            .retain(|pid, _| !live_child_pids.contains(pid));
++        for s in all.iter() {
+             if !matches!(s.status, SessionStatus::Done) {
++                // Share one pinned owner across this session's listening workers.
++                #[cfg(target_os = "linux")]
++                let owner_handle = std::cell::OnceCell::new();
+                 for child in &s.children {
+                     live_child_pids.insert(child.pid);
+-                    if let Some(port) = child.port {
++                    if child.ports.is_empty() {
++                        #[cfg(target_os = "linux")]
++                        if self
++                            .tracked_port_children
++                            .get_mut(&child.pid)
++                            .is_some_and(|tracked| tracked.keep_during_gap(s, shared, child.pid))
++                        {
++                            continue;
++                        }
++                        self.tracked_port_children.remove(&child.pid);
++                    } else {
++                        let Some(info) = shared.process_info.get(&child.pid) else {
++                            continue;
++                        };
+                         self.tracked_port_children.insert(
+                             child.pid,
+                             TrackedPortChild {
+-                                port,
+-                                command: child.command.clone(),
++                                owner_pid: s.pid,
++                                #[cfg(target_os = "linux")]
++                                owner_handle: owner_handle
++                                    .get_or_init(|| process::PidFd::open(s.pid).ok().map(Arc::new))
++                                    .clone(),
++                                #[cfg(target_os = "linux")]
++                                owner_session: s.session_id.clone(),
++                                ports: child.ports.clone(),
++                                label: child.command.clone(),
++                                #[cfg(target_os = "linux")]
++                                expected_command: info.verified_argv().unwrap_or_default(),
++                                #[cfg(not(target_os = "linux"))]
++                                expected_command: info.command.clone(),
+                                 project_name: s.project_name.clone(),
++                                #[cfg(target_os = "linux")]
++                                handle: process::PidFd::open(child.pid).ok(),
+                             },
+                         );
+                     }
+@@ -465,27 +959,59 @@
+             }
+         }
+ 
++        #[cfg(target_os = "linux")]
++        self.refresh_shared_listeners(shared, &roots, &live_child_pids);
++
+         // 2. Detect orphans: tracked PIDs that are no longer children of any live session
+         //    but are still alive and have an open port
+         self.orphan_ports.clear();
+         let mut stale_pids = Vec::new();
+-        for (pid, tracked) in &self.tracked_port_children {
++        for (pid, tracked) in &mut self.tracked_port_children {
+             if live_child_pids.contains(pid) {
+                 continue; // still owned by a live session
+             }
+             // Check if process is still alive and still has the port open
+-            let still_listening = shared
+-                .ports
+-                .get(pid)
+-                .is_some_and(|ports| ports.contains(&tracked.port));
+-            let still_alive = shared.process_info.contains_key(pid);
+-            if still_alive && still_listening {
+-                self.orphan_ports.push(OrphanPort {
+-                    port: tracked.port,
+-                    pid: *pid,
+-                    command: tracked.command.clone(),
+-                    project_name: tracked.project_name.clone(),
+-                });
++            let Some(info) = shared.process_info.get(pid) else {
++                stale_pids.push(*pid);
++                continue;
++            };
++            #[cfg(target_os = "linux")]
++            if tracked
++                .handle
++                .as_ref()
++                .is_some_and(|handle| handle.has_exited())
++            {
++                stale_pids.push(*pid);
++                continue;
++            }
++            let verified = tracked.refresh_ports(info, &shared.ports);
++            if verified || !tracked.ports.is_empty() {
++                // Keep detached listeners visible for their original session.
++                // Never attach them to a new session using the same PID.
++                #[cfg(target_os = "linux")]
++                if verified
++                    && tracked
++                        .owner_handle
++                        .as_ref()
++                        .is_some_and(|h| h.signal(0).is_ok())
++                {
++                    if let Some(owner) = all.iter_mut().find(|s| {
++                        s.pid == tracked.owner_pid && s.session_id == tracked.owner_session
++                    }) {
++                        owner.children.push(info.as_child(&shared.ports));
++                    }
++                    continue;
++                }
++                if !tracked.is_orphan(*pid, &shared.process_info) {
++                    continue;
++                }
++                self.orphan_ports
++                    .extend(tracked.ports.iter().map(|&port| OrphanPort {
++                        port,
++                        pid: *pid,
++                        command: tracked.label.clone(),
++                        project_name: tracked.project_name.clone(),
++                    }));
+             } else {
+                 stale_pids.push(*pid);
+             }
+@@ -496,13 +1022,253 @@
+         }
+         self.orphan_ports.sort_by_key(|o| o.port);
+ 
+-        all
++        // Detached listeners contribute CPU only after their owner is verified.
++        shared.update_worker_activity(all, &roots);
+     }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[cfg(target_os = "linux")]
++    fn test_worker(ppid: u32) -> process::ProcInfo {
++        process::ProcInfo {
++            pid: std::process::id(),
++            ppid,
++            command: std::fs::read_to_string("/proc/self/cmdline")
++                .unwrap()
++                .replace('\0', " ")
++                .trim()
++                .to_owned(),
++            rss_kb: 10,
++            cpu_pct: 0.0,
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn detached_shared_listener_stays_visible_without_becoming_an_orphan() {
++        let mut host = std::process::Command::new("cat")
++            .stdin(std::process::Stdio::piped())
++            .spawn()
++            .unwrap();
++        let owner = host.id();
++        let worker = test_worker(owner);
++        let pid = worker.pid;
++        let mut shared = SharedProcessData::from_process_info(
++            HashMap::from([
++                (pid, worker),
++                (
++                    owner,
++                    process::ProcInfo {
++                        pid: owner,
++                        ppid: 1,
++                        command: "codex app-server".into(),
++                        rss_kb: 100,
++                        cpu_pct: 0.0,
++                    },
++                ),
++            ]),
++            Some(&HashMap::from([(pid, vec![4000]), (owner, vec![9000])])),
++            false,
++        );
++        let mut collector = MultiCollector::with_hidden(&[]);
++        for ports in [vec![4000], vec![]] {
++            shared.ports.insert(pid, ports);
++            collector.refresh_workers(&shared, &mut [], &[owner]);
++            assert_eq!(collector.shared_listeners.len(), 1);
++            assert_eq!(collector.codex_hosts[&owner].children.len(), 1);
++        }
++        shared.children_map.clear();
++        shared.process_info.get_mut(&pid).unwrap().ppid = 1;
++        shared.ports.remove(&owner);
++        for ports in [vec![4001, 4002], vec![], vec![4003]] {
++            shared.ports.insert(pid, ports.clone());
++            collector.refresh_workers(&shared, &mut [], &[owner]);
++            let current = &collector.codex_hosts[&owner];
++            assert_eq!(current.children.len(), 1);
++            assert_eq!(current.children[0].ports, ports);
++            assert_eq!(
++                current.ports.get(&pid),
++                (!ports.is_empty()).then_some(&ports)
++            );
++            assert!(collector.tracked_port_children.is_empty());
++            assert!(collector.orphan_ports.is_empty());
++        }
++        host.wait().unwrap();
++        shared.process_info.remove(&owner);
++        collector.refresh_workers(&shared, &mut [], &[]);
++        assert!(collector.shared_listeners.is_empty());
++        assert!(collector.orphan_ports.is_empty());
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn detached_worker_activity_and_listeners_follow_the_verified_process() {
++        let mut app = crate::app::App::new_with_config(Default::default(), &[], Default::default());
++        crate::demo::populate_demo(&mut app);
++        let mut session = app.sessions.remove(0);
++        let mut owner = std::process::Command::new("cat")
++            .stdin(std::process::Stdio::piped())
++            .spawn()
++            .unwrap();
++        session.pid = owner.id();
++        let worker = test_worker(owner.id());
++        let pid = worker.pid;
++        let mut shared = SharedProcessData::from_process_info(
++            HashMap::from([(pid, worker)]),
++            Some(&HashMap::from([(pid, vec![4000])])),
++            false,
++        );
++        let mut collector = MultiCollector::with_hidden(&[]);
++        session.children = vec![shared.process_info[&pid].as_child(&shared.ports)];
++        collector.refresh_workers(&shared, std::slice::from_mut(&mut session), &[]);
++
++        // The last port closes while the worker is still attached.
++        shared.ports.clear();
++        session.children = vec![shared.process_info[&pid].as_child(&shared.ports)];
++        collector.refresh_workers(&shared, std::slice::from_mut(&mut session), &[]);
++        assert!(collector.tracked_port_children[&pid].ports.is_empty());
++
++        shared.children_map.clear();
++        shared.process_info.get_mut(&pid).unwrap().ppid = 1;
++        for (cpu, ports, status) in [
++            (80.0, vec![4000, 4001], SessionStatus::Executing),
++            (0.0, vec![4001], SessionStatus::Waiting),
++            (0.0, vec![], SessionStatus::Waiting),
++            (70.0, vec![4002], SessionStatus::Executing),
++        ] {
++            shared.process_info.get_mut(&pid).unwrap().cpu_pct = cpu;
++            shared.ports.insert(pid, ports.clone());
++            session.children.clear();
++            session.status = SessionStatus::Waiting;
++            session.current_tasks = vec!["waiting for input".into()];
++            collector.refresh_workers(&shared, std::slice::from_mut(&mut session), &[]);
++            assert_eq!(session.status, status);
++            assert_eq!(session.children.len(), 1);
++            assert_eq!(session.children[0].ports, ports);
++            assert_eq!(collector.tracked_port_children[&pid].ports, ports);
++            assert!(collector.orphan_ports.is_empty());
++        }
++
++        owner.wait().unwrap();
++        collector.refresh_workers(&shared, &mut [], &[]);
++        assert_eq!(collector.orphan_ports.len(), 1);
++        assert_eq!(collector.orphan_ports[0].port, 4002);
++
++        // A changed command must never inherit eligibility for a new port.
++        collector
++            .tracked_port_children
++            .get_mut(&pid)
++            .unwrap()
++            .expected_command = "other".into();
++        shared.ports.insert(pid, vec![4003]);
++        collector.refresh_workers(&shared, &mut [], &[]);
++        assert!(collector.orphan_ports.is_empty());
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn detached_listener_requires_confirmed_owner_exit() {
++        let mut owner = std::process::Command::new("cat")
++            .stdin(std::process::Stdio::piped())
++            .spawn()
++            .unwrap();
++        let mut tracked = TrackedPortChild {
++            owner_pid: owner.id(),
++            owner_handle: None,
++            owner_session: "session".into(),
++            ports: vec![4000],
++            label: "node".into(),
++            expected_command: "node\0".into(),
++            project_name: "test".into(),
++            handle: None,
++        };
++        let worker = process::ProcInfo {
++            pid: u32::MAX,
++            ppid: 1,
++            command: "node".into(),
++            rss_kb: 10,
++            cpu_pct: 0.0,
++        };
++        let pid = worker.pid;
++        // Simulate an incomplete scan with only the detached worker.
++        let mut processes = HashMap::from([(pid, worker)]);
++        assert!(!tracked.is_orphan(pid, &processes));
++        tracked.owner_handle = Some(Arc::new(process::PidFd::open(owner.id()).unwrap()));
++        assert!(!tracked.is_orphan(pid, &processes));
++        owner.wait().unwrap();
++        assert!(tracked.is_orphan(pid, &processes));
++        processes.get_mut(&pid).unwrap().ppid = 32;
++        assert!(!tracked.is_orphan(pid, &processes));
++    }
++
++    #[test]
++    fn orphan_identity_preserves_newlines_and_argument_boundaries() {
++        let mut collector = MultiCollector::with_hidden(&[]);
++        let expected = "python3\0-c\0import time\ntime.sleep(10)\0";
++        collector.tracked_port_children.insert(
++            23,
++            TrackedPortChild {
++                owner_pid: 20,
++                #[cfg(target_os = "linux")]
++                owner_handle: None,
++                #[cfg(target_os = "linux")]
++                owner_session: "session".into(),
++                ports: vec![4000],
++                label: "python3".into(),
++                expected_command: expected.into(),
++                project_name: "test".into(),
++                #[cfg(target_os = "linux")]
++                handle: None,
++            },
++        );
++        let orphan = OrphanPort {
++            pid: 23,
++            port: 4000,
++            command: "python3".into(),
++            project_name: "test".into(),
++        };
++        assert!(collector.matches_tracked_command(&orphan, expected));
++        assert!(!collector.matches_tracked_command(&orphan, &expected.replace('\n', "?")));
++        assert!(!collector.matches_tracked_command(&orphan, &expected.replace(' ', "\0")));
++    }
++
++    #[test]
++    fn orphan_cleanup_requires_the_private_command_and_matching_port() {
++        let mut collector = MultiCollector::with_hidden(&[]);
++        let expected = "node server.js --token dummy-test-key";
++        collector.tracked_port_children.insert(
++            23,
++            TrackedPortChild {
++                owner_pid: 20,
++                #[cfg(target_os = "linux")]
++                owner_handle: None,
++                #[cfg(target_os = "linux")]
++                owner_session: "session".into(),
++                ports: vec![4000, 4002],
++                label: "node".into(),
++                expected_command: expected.into(),
++                project_name: "test".into(),
++                #[cfg(target_os = "linux")]
++                handle: None,
++            },
++        );
++        let mut orphan = OrphanPort {
++            pid: 23,
++            port: 4000,
++            command: "node".into(),
++            project_name: "test".into(),
++        };
++        assert!(collector.matches_tracked_command(&orphan, expected));
++        assert!(!collector.matches_tracked_command(&orphan, "node"));
++        assert!(!collector.matches_tracked_command(&orphan, "node other.js"));
++        orphan.port = 4001;
++        assert!(!collector.matches_tracked_command(&orphan, expected));
++        orphan.port = 4002;
++        assert!(collector.matches_tracked_command(&orphan, expected));
++    }
+ 
+     #[test]
+     fn with_hidden_empty_keeps_all_collectors() {
+--- a/src/collector/opencode.rs
++++ b/src/collector/opencode.rs
+@@ -1,5 +1,5 @@
+ use super::{process, context_window_for_model};
+-use crate::model::{AgentSession, ChildProcess, LaunchSurface, SessionStatus};
++use crate::model::{AgentSession, LaunchSurface, SessionStatus};
+ use serde_json::Value;
+ use std::collections::{HashMap, HashSet};
+ use std::fs;
+@@ -120,21 +120,11 @@
+ 
+             let age_ms = now_ms.saturating_sub(ds.time_updated);
+             let since_update_secs = age_ms / 1000;
+-            let status = if since_update_secs < 30 {
++            // MultiCollector applies descendant CPU after resolving nested agents.
++            let status = if since_update_secs < 30 || proc.is_some_and(|p| p.cpu_pct > 1.0) {
+                 SessionStatus::Thinking
+             } else {
+-                let cpu_active = proc.is_some_and(|p| p.cpu_pct > 1.0);
+-                let has_active_child = process::has_active_descendant(
+-                    matched_pid,
+-                    &shared.children_map,
+-                    &shared.process_info,
+-                    5.0,
+-                );
+-                if cpu_active || has_active_child {
+-                    SessionStatus::Thinking
+-                } else {
+-                    SessionStatus::Waiting
+-                }
++                SessionStatus::Waiting
+             };
+ 
+             let project_name = if !ds.project_name.is_empty() {
+@@ -165,13 +155,7 @@
+                     continue;
+                 }
+                 if let Some(cproc) = shared.process_info.get(&cpid) {
+-                    let port = shared.ports.get(&cpid).and_then(|v| v.first().copied());
+-                    children.push(ChildProcess {
+-                        pid: cpid,
+-                        command: cproc.command.clone(),
+-                        mem_kb: cproc.rss_kb,
+-                        port,
+-                    });
++                    children.push(cproc.as_child(&shared.ports));
+                 }
+                 if let Some(grandchildren) = shared.children_map.get(&cpid) {
+                     stack.extend(grandchildren);
+--- a/src/collector/process.rs
++++ b/src/collector/process.rs
+@@ -2,6 +2,50 @@
+ #[cfg(target_os = "linux")]
+ use std::fs;
+ use std::process::Command;
++
++/// Pin a single Linux process across validation and signal delivery.
++/// Never fall back to a numeric PID if the kernel refuses either operation.
++#[cfg(target_os = "linux")]
++pub(crate) struct PidFd(std::os::fd::OwnedFd);
++
++#[cfg(target_os = "linux")]
++impl PidFd {
++    pub(crate) fn open(pid: u32) -> std::io::Result<Self> {
++        use std::os::fd::FromRawFd;
++        // SAFETY: pidfd_open takes a numeric PID and zero flags, no pointers.
++        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
++        if fd < 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        // SAFETY: a successful syscall returned a new descriptor owned by us.
++        Ok(Self(unsafe {
++            std::os::fd::OwnedFd::from_raw_fd(fd as i32)
++        }))
++    }
++
++    pub(crate) fn has_exited(&self) -> bool {
++        matches!(self.signal(0), Err(e) if e.raw_os_error() == Some(libc::ESRCH))
++    }
++
++    pub(crate) fn signal(&self, signal: libc::c_int) -> std::io::Result<()> {
++        use std::os::fd::AsRawFd;
++        // SAFETY: the descriptor stays open for this call. Null siginfo
++        // requests the kernel's default signal metadata.
++        let result = unsafe {
++            libc::syscall(
++                libc::SYS_pidfd_send_signal,
++                self.0.as_raw_fd(),
++                signal,
++                std::ptr::null::<libc::siginfo_t>(),
++                0u32,
++            )
++        };
++        if result < 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        Ok(())
++    }
++}
+ 
+ #[derive(Debug)]
+ pub struct ProcInfo {
+@@ -10,6 +54,177 @@
+     pub rss_kb: u64,
+     pub cpu_pct: f64,
+     pub command: String,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum CodexMode {
++    Cli,
++    Exec,
++    AppServer,
++    McpServer,
++}
++
++impl ProcInfo {
++    pub(crate) fn listening_ports(&self, listeners: &HashMap<u32, Vec<u16>>) -> Vec<u16> {
++        let mut ports = listeners.get(&self.pid).cloned().unwrap_or_default();
++        ports.sort_unstable();
++        ports.dedup();
++        ports
++    }
++
++    pub(crate) fn as_child(
++        &self,
++        listeners: &HashMap<u32, Vec<u16>>,
++    ) -> crate::model::ChildProcess {
++        let ports = self.listening_ports(listeners);
++        crate::model::ChildProcess {
++            pid: self.pid,
++            command: self.worker_label(),
++            mem_kb: self.rss_kb,
++            port: ports.first().copied(),
++            ports,
++        }
++    }
++
++    pub(crate) fn codex_mode(&self) -> Option<CodexMode> {
++        self.codex_command().and_then(|cmd| codex_mode(&cmd))
++    }
++
++    /// Use the same argv for subcommand detection and wrapper filtering.
++    pub(crate) fn codex_command(&self) -> Option<std::borrow::Cow<'_, str>> {
++        // The flattened display command loses argv boundaries. A binary
++        // path can itself contain whitespace, so only use a cheap prefilter.
++        #[cfg(target_os = "linux")]
++        if !self.command.contains("codex") {
++            return None;
++        }
++        Some(self.command_with_argv())
++    }
++
++    pub(crate) fn command_with_argv(&self) -> std::borrow::Cow<'_, str> {
++        // Only candidate processes need a second read. Keep argument boundaries
++        // for quoted prompts and options, without storing a second copy in ProcInfo.
++        #[cfg(target_os = "linux")]
++        if let Some(raw) = self.verified_argv() {
++            return raw.into();
++        }
++        self.command.as_str().into()
++    }
++
++    #[cfg(target_os = "linux")]
++    pub(crate) fn verified_argv(&self) -> Option<String> {
++        let raw = fs::read_to_string(format!("/proc/{}/cmdline", self.pid)).ok()?;
++        (!self.command.is_empty() && raw.replace('\0', " ").trim() == self.command).then_some(raw)
++    }
++
++    /// Runtimes can overwrite argv[0] with a process title containing secrets.
++    /// On Linux never fall back to cmdline, even if the worker has exited.
++    pub(crate) fn worker_label(&self) -> String {
++        #[cfg(target_os = "linux")]
++        let name = fs::read_link(format!("/proc/{}/exe", self.pid))
++            .ok()
++            .and_then(|path| {
++                path.file_name()
++                    .map(|name| name.to_string_lossy().into_owned())
++            });
++        #[cfg(not(target_os = "linux"))]
++        let name = self
++            .command
++            .split_whitespace()
++            .next()
++            .and_then(last_path_segment)
++            .map(str::to_owned);
++        let label = super::sanitize_terminal_text(name.as_deref().unwrap_or("?"));
++        if label.is_empty() {
++            "?".to_owned()
++        } else {
++            label
++        }
++    }
++}
++
++pub(crate) fn codex_mode(command: &str) -> Option<CodexMode> {
++    if command.contains('\0') {
++        return codex_args(command.split_terminator('\0'));
++    }
++    #[cfg(windows)]
++    return codex_args(windows_command_tokens(command).iter().map(String::as_str));
++    #[cfg(not(windows))]
++    codex_args(command.split_whitespace())
++}
++
++fn consume_agent<'a>(args: &mut impl Iterator<Item = &'a str>, name: &str) -> bool {
++    #[cfg(not(windows))]
++    use unix_token_has_binary as matches_binary;
++    #[cfg(windows)]
++    use windows_token_has_binary as matches_binary;
++    let Some(first) = args.next() else {
++        return false;
++    };
++    let wrapper = matches!(
++        last_path_segment(first),
++        Some("node" | "node.exe" | "sh" | "sh.exe" | "bash" | "env" | "bun")
++    );
++    matches_binary(first, name)
++        || (wrapper
++            && args
++                .next()
++                .is_some_and(|script| matches_binary(script, name)))
++}
++
++pub(crate) fn matches_agent(command: &str, name: &str) -> bool {
++    if command.contains('\0') {
++        return consume_agent(&mut command.split_terminator('\0'), name);
++    }
++    #[cfg(windows)]
++    return consume_agent(
++        &mut windows_command_tokens(command).iter().map(String::as_str),
++        name,
++    );
++    #[cfg(not(windows))]
++    consume_agent(&mut command.split_whitespace(), name)
++}
++
++fn codex_args<'a>(mut args: impl Iterator<Item = &'a str>) -> Option<CodexMode> {
++    if !consume_agent(&mut args, "codex") {
++        return None;
++    }
++    // Only the first positional argument can be the subcommand. Never search
++    // user prompts, option values, or arguments belonging to another command.
++    while let Some(arg) = args.next() {
++        match arg {
++            "--" => break,
++            "-c"
++            | "--config"
++            | "--enable"
++            | "--disable"
++            | "--remote"
++            | "--remote-auth-token-env"
++            | "--env"
++            | "-i"
++            | "--image"
++            | "-m"
++            | "--model"
++            | "--local-provider"
++            | "-p"
++            | "--profile"
++            | "-s"
++            | "--sandbox"
++            | "-C"
++            | "--cd"
++            | "--add-dir"
++            | "-a"
++            | "--ask-for-approval" => {
++                args.next();
++            }
++            flag if flag.starts_with('-') => continue,
++            "app-server" => return Some(CodexMode::AppServer),
++            "mcp-server" => return Some(CodexMode::McpServer),
++            "exec" | "e" => return Some(CodexMode::Exec),
++            _ => break,
++        }
++    }
++    Some(CodexMode::Cli)
+ }
+ 
+ /// Resolve all symlinks in /proc/{pid}/fd, returning their targets.
+@@ -29,6 +244,46 @@
+ 
+ #[cfg(target_os = "linux")]
+ pub fn get_process_info() -> HashMap<u32, ProcInfo> {
++    // Independent identity checks must not advance the monitor's CPU baseline.
++    scan_process_info(&mut CpuHistory::default())
++}
++
++#[cfg(target_os = "linux")]
++#[derive(Default)]
++pub(crate) struct CpuHistory {
++    uptime_ticks: u64,
++    // PID and process start time together distinguish reused PIDs.
++    ticks: HashMap<(u32, u64), u64>,
++}
++
++#[cfg(target_os = "linux")]
++impl CpuHistory {
++    pub(crate) fn sample(&mut self) -> HashMap<u32, ProcInfo> {
++        if self.uptime_ticks == 0 {
++            // Even --once and --json need two samples to distinguish a sleeping
++            // worker from one still burning CPU after startup.
++            scan_process_info(self);
++            std::thread::sleep(std::time::Duration::from_millis(100));
++        }
++        scan_process_info(self)
++    }
++
++    fn percent(&self, pid: u32, start: u64, ticks: u64, now: u64) -> f64 {
++        let (base, then) = match self.ticks.get(&(pid, start)) {
++            Some(&old) => (old, self.uptime_ticks),
++            // A worker born within this interval started at zero CPU ticks.
++            None if start >= self.uptime_ticks => (0, start),
++            None => return 0.0,
++        };
++        if now <= then {
++            return 0.0;
++        }
++        100.0 * ticks.saturating_sub(base) as f64 / (now - then) as f64
++    }
++}
++
++#[cfg(target_os = "linux")]
++fn scan_process_info(previous: &mut CpuHistory) -> HashMap<u32, ProcInfo> {
+     let mut map = HashMap::new();
+ 
+     let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+@@ -38,6 +293,8 @@
+         .ok()
+         .and_then(|s| s.split_whitespace().next()?.parse().ok())
+         .unwrap_or(0.0);
++    let uptime_ticks = (uptime_secs * clk_tck) as u64;
++    let mut ticks = HashMap::with_capacity(previous.ticks.len());
+ 
+     let entries = match fs::read_dir("/proc") {
+         Ok(e) => e,
+@@ -67,25 +324,16 @@
+             continue;
+         }
+         let ppid: u32 = fields[1].parse().unwrap_or(0);
+-        let utime: u64 = fields[11].parse().unwrap_or(0);
+-        let stime: u64 = fields[12].parse().unwrap_or(0);
+-        let starttime: u64 = fields[19].parse().unwrap_or(0);
++        let (Ok(utime), Ok(stime), Ok(starttime)) = (
++            fields[11].parse::<u64>(),
++            fields[12].parse::<u64>(),
++            fields[19].parse::<u64>(),
++        ) else {
++            continue;
++        };
+         let rss_pages: u64 = fields[21].parse().unwrap_or(0);
+ 
+         let rss_kb = rss_pages * page_size / 1024;
+-
+-        // CPU%: lifetime average (total CPU time / wall time).
+-        // This differs from ps's instantaneous %CPU but is sufficient for
+-        // abtop's Working/Waiting threshold (cpu_pct > 1.0). A long-idle
+-        // process that was busy at startup will show a declining average,
+-        // eventually dropping below 1.0 as elapsed time grows.
+-        let uptime_ticks = (uptime_secs * clk_tck) as u64;
+-        let elapsed_ticks = uptime_ticks.saturating_sub(starttime);
+-        let cpu_pct = if elapsed_ticks > 0 {
+-            ((utime + stime) as f64 / elapsed_ticks as f64) * 100.0
+-        } else {
+-            0.0
+-        };
+ 
+         // /proc/{pid}/cmdline: NUL-separated
+         let command = fs::read_to_string(format!("/proc/{pid}/cmdline"))
+@@ -97,6 +345,9 @@
+             continue; // kernel thread, skip
+         }
+ 
++        let total = utime.saturating_add(stime);
++        let cpu_pct = previous.percent(pid, starttime, total, uptime_ticks);
++        ticks.insert((pid, starttime), total);
+         map.insert(
+             pid,
+             ProcInfo {
+@@ -108,6 +359,10 @@
+             },
+         );
+     }
++    *previous = CpuHistory {
++        uptime_ticks,
++        ticks,
++    };
+     map
+ }
+ 
+@@ -265,11 +520,18 @@
+     false
+ }
+ 
+-/// On Linux, parse /proc/net/tcp[6] for LISTEN sockets, then match inodes
+-/// via scan_proc_fds. Only scans FDs for PIDs in `known_pids` (from
+-/// get_process_info) to avoid scanning all 500+ /proc entries.
++/// A socket may have multiple owners after a fork. Keep the inode for
++/// display without dropping any PID from the ownership and cleanup checks.
++pub(crate) type SocketIds = HashMap<(u32, u16), Vec<u64>>;
++
+ #[cfg(target_os = "linux")]
+ pub fn get_listening_ports() -> HashMap<u32, Vec<u16>> {
++    scan_listeners(&mut SocketIds::new())
++}
++
++#[cfg(target_os = "linux")]
++pub(crate) fn scan_listeners(ids: &mut SocketIds) -> HashMap<u32, Vec<u16>> {
++    ids.clear();
+     // Step 1: Parse /proc/net/tcp + tcp6 for LISTEN sockets -> inode -> port
+     let mut inode_to_port: HashMap<u64, u16> = HashMap::new();
+     for path in &["/proc/net/tcp", "/proc/net/tcp6"] {
+@@ -318,6 +580,9 @@
+                 if let Ok(inode) = inode_str.parse::<u64>() {
+                     if let Some(&port) = inode_to_port.get(&inode) {
+                         map.entry(pid).or_default().push(port);
++                        if inode != 0 {
++                            ids.entry((pid, port)).or_default().push(inode);
++                        }
+                     }
+                 }
+             }
+@@ -411,6 +676,9 @@
+ 
+ #[cfg(not(windows))]
+ pub fn cmd_first_token_has_binary(cmd: &str, name: &str) -> bool {
++    if let Some((exe, _)) = cmd.split_once('\0') {
++        return unix_token_has_binary(exe, name);
++    }
+     cmd.split_whitespace()
+         .next()
+         .is_some_and(|tok| unix_token_has_binary(tok, name))
+@@ -534,6 +802,85 @@
+ mod tests {
+     use super::*;
+ 
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn cpu_usage_measures_only_the_current_process_and_interval() {
++        let previous = CpuHistory {
++            uptime_ticks: 1000,
++            ticks: HashMap::from([((8, 100), 800)]),
++        };
++        assert_eq!(previous.percent(8, 100, 800, 1200), 0.0);
++        assert_eq!(previous.percent(8, 100, 870, 1200), 35.0);
++        assert_eq!(previous.percent(8, 1100, 60, 1200), 60.0);
++        assert_eq!(previous.percent(8, 900, 90, 1200), 0.0);
++        assert_eq!(previous.percent(8, 100, 799, 1200), 0.0);
++        assert_eq!(previous.percent(8, 100, 801, 1000), 0.0);
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn shared_worker_ignores_process_titles_even_if_exe_is_unavailable() {
++        let mut worker = ProcInfo {
++            pid: std::process::id(),
++            ppid: 1,
++            rss_kb: 0,
++            cpu_pct: 0.0,
++            command: "dev-server --token dummy-test-key".into(),
++        };
++        let exe = std::env::current_exe().unwrap();
++        assert_eq!(
++            worker.worker_label(),
++            exe.file_name().unwrap().to_string_lossy()
++        );
++        worker.pid = u32::MAX;
++        assert_eq!(worker.worker_label(), "?");
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn pidfd_stops_targeting_a_reaped_process() {
++        // Signal zero checks liveness without delivering any signal.
++        let mut child = Command::new("cat")
++            .stdin(std::process::Stdio::piped())
++            .spawn()
++            .unwrap();
++        let handle = PidFd::open(child.id()).unwrap();
++        handle.signal(0).unwrap();
++        child.wait().unwrap();
++        assert_eq!(
++            handle.signal(0).unwrap_err().raw_os_error(),
++            Some(libc::ESRCH)
++        );
++        assert!(PidFd::open(0).is_err());
++    }
++
++    #[test]
++    fn codex_subcommand_respects_argument_boundaries() {
++        use CodexMode::*;
++        for (command, mode) in [
++            ("codex\0exec\0fix app-server handling\0", Exec),
++            ("codex\0exec\0app-server\0", Exec),
++            ("codex\0fix app-server handling\0", Cli),
++            ("codex\0app-server diagnostics\0", Cli),
++            ("codex\0--\0app-server\0", Cli),
++            (
++                "codex\0-C\0app-server\0--model=gpt\0e\0grep mcp-server\0",
++                Exec,
++            ),
++            (
++                "codex\0-c\0foo=bar baz\0app-server\0--listen\0stdio://\0",
++                AppServer,
++            ),
++            ("node\0/bin/codex\0app-server\0", AppServer),
++            ("/opt/My Tools/bin/codex\0app-server\0", AppServer),
++            ("node\0/opt/My Tools/bin/codex\0exec\0", Exec),
++            ("codex\0mcp-server\0-c\0profile=app-server\0", McpServer),
++        ] {
++            assert_eq!(codex_mode(command), Some(mode));
++        }
++        assert_eq!(codex_mode("grep codex app-server"), None);
++    }
++
+     #[test]
+     fn cmd_has_binary_basename_match() {
+         assert!(cmd_has_binary("/usr/local/bin/claude --foo", "claude"));
+--- a/src/demo.rs
++++ b/src/demo.rs
+@@ -80,12 +80,14 @@
+                     command: "cargo build --release".into(),
+                     mem_kb: 342_000,
+                     port: None,
++                    ports: vec![],
+                 },
+                 ChildProcess {
+                     pid: 7455,
+                     command: "cargo test".into(),
+                     mem_kb: 28_000,
+                     port: None,
++                    ports: vec![],
+                 },
+             ],
+ 
+@@ -349,18 +351,21 @@
+                     command: "node server.js".into(),
+                     mem_kb: 98_000,
+                     port: Some(3000),
++                    ports: vec![3000],
+                 },
+                 ChildProcess {
+                     pid: 9178,
+                     command: "node worker.js".into(),
+                     mem_kb: 52_000,
+                     port: Some(3001),
++                    ports: vec![3001],
+                 },
+                 ChildProcess {
+                     pid: 9203,
+                     command: "postgres -D /usr/local/var/postgres".into(),
+                     mem_kb: 24_000,
+                     port: Some(5432),
++                    ports: vec![5432],
+                 },
+             ],
+ 
+@@ -451,6 +456,7 @@
+                 command: "python -m http.server 8080".into(),
+                 mem_kb: 32_000,
+                 port: Some(8080),
++                ports: vec![8080],
+             }],
+ 
+             first_assistant_text: String::new(),
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -411,6 +411,16 @@
+         .collect()
+ }
+ 
++fn snapshot_worker(child: &model::ChildProcess) -> String {
++    format!(
++        "       {} {} {}K{}",
++        child.pid,
++        sanitize_output(&child.command),
++        child.mem_kb,
++        child.port_label(),
++    )
++}
++
+ fn print_snapshot(app: &App) {
+     println!(
+         "abtop — {} sessions, {} mcp servers\n",
+@@ -443,6 +453,17 @@
+         }
+         println!();
+     }
++    for host in app.codex_hosts().values() {
++        println!(
++            "  Shared Codex PID {} Mem:{}M{}",
++            host.pid,
++            host.mem_mb,
++            host.port_label(host.pid)
++        );
++        for child in &host.children {
++            println!("{}", snapshot_worker(child));
++        }
++    }
+     for session in &app.sessions {
+         let status = match &session.status {
+             model::SessionStatus::Thinking => "◉ Think",
+@@ -459,8 +480,13 @@
+         };
+         let project_label = format!("{}({})", session.project_name, sid_short);
+         let summary = sanitize_output(&app.session_summary(session));
++        let memory = if app.codex_hosts().contains_key(&session.pid) {
++            "shared".to_string()
++        } else {
++            format!("{}M", session.mem_mb)
++        };
+         println!(
+-            "  {} {:<20} {} {} {:<10} CTX:{:>3.0}% Tok:{} Mem:{}M {}",
++            "  {} {:<20} {} {} {:<10} CTX:{:>3.0}% Tok:{} Mem:{} {}",
+             session.pid,
+             sanitize_output(&project_label),
+             summary,
+@@ -468,28 +494,14 @@
+             session.model.replace("claude-", ""),
+             session.context_percent,
+             fmt_tok(session.total_tokens()),
+-            session.mem_mb,
++            memory,
+             session.elapsed_display(),
+         );
+         if let Some(task) = session.current_tasks.last() {
+             println!("       └─ {}", sanitize_output(task));
+         }
+         for child in &session.children {
+-            let port = child.port.map(|p| format!(":{}", p)).unwrap_or_default();
+-            println!(
+-                "       {} {} {}K {}",
+-                child.pid,
+-                sanitize_output(
+-                    &child
+-                        .command
+-                        .split_whitespace()
+-                        .take(3)
+-                        .collect::<Vec<_>>()
+-                        .join(" ")
+-                ),
+-                child.mem_kb / 1024,
+-                port,
+-            );
++            println!("{}", snapshot_worker(child));
+         }
+     }
+ }
+@@ -573,6 +585,18 @@
+     use ratatui::backend::TestBackend;
+ 
+     #[test]
++    fn snapshot_keeps_worker_memory_in_kibibytes() {
++        let worker = model::ChildProcess {
++            pid: 44,
++            command: "python3".into(),
++            mem_kb: 10_532,
++            port: Some(3000),
++            ports: vec![3000, 4000],
++        };
++        assert_eq!(snapshot_worker(&worker).trim(), "44 python3 10532K :3000 :4000");
++    }
++
++    #[test]
+     fn mouse_capture_is_opt_in() {
+         assert!(!should_enable_mouse_capture(["abtop"]));
+         assert!(should_enable_mouse_capture(["abtop", "--mouse"]));
+--- a/src/model/session.rs
++++ b/src/model/session.rs
+@@ -84,7 +84,15 @@
+     pub pid: u32,
+     pub command: String,
+     pub mem_kb: u64,
++    /// First listening port for older snapshot readers.
+     pub port: Option<u16>,
++    pub ports: Vec<u16>,
++}
++
++impl ChildProcess {
++    pub(crate) fn port_label(&self) -> String {
++        self.ports.iter().map(|p| format!(" :{p}")).collect()
++    }
+ }
+ 
+ /// A port left open by a process whose parent session has ended.
+--- a/src/snapshot.rs
++++ b/src/snapshot.rs
+@@ -41,6 +41,8 @@
+     pub interval_ms: u64,
+     /// Live agent sessions, newest first (same order as the TUI).
+     pub sessions: Vec<SessionView>,
++    /// Shared memory and children are reported once, keyed by session PID.
++    pub codex_hosts: std::collections::BTreeMap<u32, crate::collector::SharedCodexHost>,
+     /// Account-level rate limits (Claude, Codex, …).
+     pub rate_limits: Vec<RateLimitInfo>,
+     /// Ports left open by processes whose parent session has ended. Empty on a
+@@ -285,6 +287,7 @@
+             token_rate: self.token_rates.back().copied().unwrap_or(0.0),
+             interval_ms,
+             sessions,
++            codex_hosts: self.codex_hosts().clone(),
+             rate_limits: self.rate_limits.clone(),
+             orphan_ports: self.orphan_ports.clone(),
+             mcp_servers,
+--- a/src/ui/footer.rs
++++ b/src/ui/footer.rs
+@@ -49,6 +49,11 @@
+         return;
+     }
+ 
++    // Keep a pending destructive action visible even with a filter or narrow panel.
++    if let Some(msg) = app.kill_prompt() {
++        f.render_widget(Paragraph::new(msg), area);
++        return;
++    }
+     let compact = area.width <= 80;
+     let ultra_compact = area.width <= 70;
+ 
+@@ -107,6 +112,22 @@
+         Style::default().fg(theme.main_fg),
+     ));
+ 
++    // Keep verification failures readable when shortcuts or filters fill the footer.
++    let status_text = app
++        .status_msg
++        .as_ref()
++        .filter(|(_, when)| when.elapsed().as_secs() < 3)
++        .map(|(msg, _)| msg.as_str());
++    if let Some(msg) = status_text {
++        let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
++        if compact
++            || !app.filter_text.is_empty()
++            || used + msg.chars().count() + 2 > area.width as usize
++        {
++            f.render_widget(Paragraph::new(msg), area);
++            return;
++        }
++    }
+     // Show active filter or transient status
+     if !compact && !app.filter_text.is_empty() {
+         spans.push(Span::styled(
+@@ -114,11 +135,6 @@
+             Style::default().fg(theme.status_fg),
+         ));
+     } else if !compact {
+-        let status_text = app
+-            .status_msg
+-            .as_ref()
+-            .filter(|(_, when)| when.elapsed().as_secs() < 3)
+-            .map(|(msg, _)| msg.as_str());
+         if let Some(msg) = status_text {
+             spans.push(Span::styled(
+                 format!(" {msg} "),
+@@ -163,6 +179,19 @@
+     use crate::config::PanelVisibility;
+     use ratatui::backend::TestBackend;
+     use ratatui::Terminal;
++
++    #[test]
++    fn compact_footer_shows_cleanup_failures_with_filter() {
++        let mut app = App::new_with_config(Theme::default(), &[], PanelVisibility::default());
++        app.filter_text = "demo".into();
++        let error = "Orphan cleanup failed for 1 PID(s)";
++        app.set_status(error.into());
++        let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
++        terminal
++            .draw(|f| draw_footer(f, &app, Rect::new(0, 0, 60, 1), &app.theme))
++            .unwrap();
++        assert!(format!("{}", terminal.backend()).contains(error));
++    }
+ 
+     #[test]
+     fn footer_renders_concise_cmux_socket_failure() {
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -911,20 +911,10 @@
+         return false;
+     }
+ 
+-    let live_ports = app
+-        .sessions
+-        .iter()
+-        .map(|session| {
+-            session
+-                .children
+-                .iter()
+-                .filter(|child| child.port.is_some())
+-                .count()
+-        })
+-        .sum::<usize>() as u16;
+-    let kill_line = 1 + live_ports + app.orphan_ports.len() as u16;
+-    let kill_row = area.y + 1 + kill_line;
+-    row == kill_row && kill_row < area.y + area.height.saturating_sub(1)
++    // Use the same rows as the renderer. A click on a shared port must
++    // never target the orphan cleanup action below it.
++    let kill_row = usize::from(area.y) + 2 + ports::live_ports(app).len() + app.orphan_ports.len();
++    usize::from(row) == kill_row && row < area.bottom().saturating_sub(1)
+ }
+ 
+ fn contains(area: Rect, column: u16, row: u16) -> bool {
+@@ -1238,18 +1228,24 @@
+             .find(|(section, _)| *section == NarrowSection::Ports)
+             .map(|(_, area)| area)
+             .unwrap();
++        let worker = app
++            .sessions
++            .iter_mut()
++            .flat_map(|s| &mut s.children)
++            .find(|child| child.port.is_some())
++            .unwrap();
++        worker.ports.push(9001);
+         let live_ports = app
+             .sessions
+             .iter()
+-            .map(|session| {
+-                session
+-                    .children
+-                    .iter()
+-                    .filter(|child| child.port.is_some())
+-                    .count()
+-            })
++            .flat_map(|session| &session.children)
++            .map(|child| child.ports.len())
+             .sum::<usize>() as u16;
+         let kill_row = ports_area.y + 1 + 1 + live_ports + app.orphan_ports.len() as u16;
++        assert_ne!(
++            click_target(&app, area, ports_area.x + 2, kill_row - 1),
++            Some(ClickTarget::KillOrphanPorts)
++        );
+         assert_eq!(
+             click_target(&app, area, ports_area.x + 2, kill_row),
+             Some(ClickTarget::KillOrphanPorts)
+--- a/src/ui/ports.rs
++++ b/src/ui/ports.rs
+@@ -8,6 +8,45 @@
+ use ratatui::Frame;
+ 
+ use super::{btop_block_active, grad_at, make_gradient};
++
++pub(super) fn live_ports(app: &App) -> Vec<(u16, String, String)> {
++    let mut seen = std::collections::HashSet::<u64>::new();
++    let mut new_listener = |pid, port| {
++        let Some(ids) = app.socket_ids().get(&(pid, port)) else {
++            return true;
++        };
++        let count = seen.len();
++        seen.extend(ids.iter().copied());
++        seen.len() > count
++    };
++    // Collect (port, project_name, session_id_short)
++    let mut all_ports: Vec<(u16, String, String)> = Vec::new();
++    for session in &app.sessions {
++        let sid_short = if session.session_id.len() >= 8 {
++            &session.session_id[..8]
++        } else {
++            &session.session_id
++        };
++        for child in &session.children {
++            for &port in &child.ports {
++                if new_listener(child.pid, port) {
++                    all_ports.push((port, session.project_name.clone(), sid_short.to_string()));
++                }
++            }
++        }
++    }
++    for host in app.codex_hosts().values() {
++        for (&owner, ports) in &host.ports {
++            for &port in ports {
++                if new_listener(owner, port) {
++                    all_ports.push((port, "Shared Codex".into(), host.pid.to_string()));
++                }
++            }
++        }
++    }
++    all_ports.sort_by_key(|p| p.0);
++    all_ports
++}
+ 
+ pub(crate) fn draw_ports_panel(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
+     draw_ports_panel_active(f, app, area, theme, false);
+@@ -20,21 +59,7 @@
+     theme: &Theme,
+     active: bool,
+ ) {
+-    // Collect (port, project_name, session_id_short)
+-    let mut all_ports: Vec<(u16, String, String)> = Vec::new();
+-    for session in &app.sessions {
+-        let sid_short = if session.session_id.len() >= 8 {
+-            &session.session_id[..8]
+-        } else {
+-            &session.session_id
+-        };
+-        for child in &session.children {
+-            if let Some(port) = child.port {
+-                all_ports.push((port, session.project_name.clone(), sid_short.to_string()));
+-            }
+-        }
+-    }
+-    all_ports.sort_by_key(|p| p.0);
++    let all_ports = live_ports(app);
+ 
+     let mut port_counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+     for (port, _, _) in &all_ports {
+@@ -103,6 +128,21 @@
+         )));
+     }
+ 
++    // Keep idle hosts visible alongside other agents. Append below the
++    // existing controls so they retain their mouse hit targets.
++    if !app.sessions.is_empty() {
++        for host in app.codex_hosts().values() {
++            if !app.sessions.iter().any(|session| session.pid == host.pid) {
++                lines.push(Line::from(format!(
++                    " Codex {} · {}M · {} children",
++                    host.pid,
++                    host.mem_mb,
++                    host.children.len()
++                )));
++            }
++        }
++    }
++
+     let block = btop_block_active("ports", "⁵", theme.net_box, theme, active);
+     f.render_widget(Paragraph::new(lines).block(block), area);
+ }
+--- a/src/ui/sessions.rs
++++ b/src/ui/sessions.rs
+@@ -240,7 +240,9 @@
+         }
+         if show_memory {
+             cells.push(Cell::from(Span::styled(
+-                if session.mem_mb > 0 {
++                if let Some(host) = app.codex_hosts().get(&session.pid) {
++                    format!("S {}M", host.mem_mb)
++                } else if session.mem_mb > 0 {
+                     format!("{}M", session.mem_mb)
+                 } else {
+                     "—".into()
+@@ -530,7 +532,9 @@
+             height: footer_h.min(detail_area.height),
+         };
+ 
+-        let has_children = !session.children.is_empty();
++        let host = app.codex_hosts().get(&session.pid);
++        let children = host.map_or(&session.children, |h| &h.children);
++        let has_children = host.is_some() || !children.is_empty();
+         let has_subagents = !session.subagents.is_empty();
+         let has_tool_calls = !session.tool_calls.is_empty();
+         let has_chat = !session.chat_messages.is_empty();
+@@ -546,8 +550,10 @@
+         // and use the whole lower area otherwise.
+         const CHAT_SPLIT_MIN_WIDTH: u16 = 120;
+         let chat_default = !file_audit_focused && !app.show_timeline && has_chat;
+-        let chat_side_by_side =
+-            chat_default && has_left_detail && detail_body.width >= CHAT_SPLIT_MIN_WIDTH;
++        let chat_side_by_side = chat_default
++            && has_left_detail
++            && (detail_body.width >= CHAT_SPLIT_MIN_WIDTH
++                || (host.is_some() && detail_body.width >= 90));
+         let chat_full_width = chat_default && !chat_side_by_side;
+         const TIMELINE_SPLIT_MIN_WIDTH: u16 = 120;
+         let timeline_default = !file_audit_focused
+@@ -592,7 +598,12 @@
+             } else {
+                 &session.session_id
+             };
+-            let session_ref = if header_area.width <= 80 {
++            let session_ref = if let Some(h) = host.filter(|_| header_area.width < 110) {
++                format!(
++                    "Shared Codex {} {}M · {} · {}",
++                    h.pid, h.mem_mb, sid_short, session.project_name
++                )
++            } else if header_area.width <= 80 {
+                 format!("►{} · {}", sid_short, session.project_name)
+             } else {
+                 format!("►{} · {}", session.session_id, session.cwd)
+@@ -686,28 +697,30 @@
+                         let children_area = body_chunks[0];
+                         let mut lines = Vec::new();
+                         lines.push(Line::from(Span::styled(
+-                            format!(" {}", t("detail.children").as_str()),
++                            match host {
++                                Some(h) => format!(
++                                    " Shared Codex PID {} ({}M){}",
++                                    h.pid,
++                                    h.mem_mb,
++                                    h.port_label(h.pid)
++                                ),
++                                None => format!(" {}", t("detail.children").as_str()),
++                            },
+                             Style::default()
+                                 .fg(theme.title)
+                                 .add_modifier(Modifier::BOLD),
+                         )));
+-                        for child in &session.children {
+-                            let cmd_short = child
+-                                .command
+-                                .split_whitespace()
+-                                .take(3)
+-                                .collect::<Vec<_>>()
+-                                .join(" ");
+-                            let port_str =
+-                                child.port.map(|p| format!(" :{}", p)).unwrap_or_default();
+-                            let max_cmd = (children_area.width as usize).saturating_sub(18);
++                        for child in children {
++                            let port_str = child.port_label();
++                            let max_cmd =
++                                (children_area.width as usize).saturating_sub(14 + port_str.len());
+                             lines.push(Line::from(vec![
+                                 Span::styled(
+                                     format!(" {:<6}", child.pid),
+                                     Style::default().fg(theme.main_fg),
+                                 ),
+                                 Span::styled(
+-                                    truncate_str(&cmd_short, max_cmd),
++                                    truncate_str(&child.command, max_cmd),
+                                     Style::default().fg(theme.graph_text),
+                                 ),
+                                 Span::styled(
+@@ -896,6 +909,27 @@
+             )));
+             f.render_widget(Paragraph::new(footer_lines), detail_footer);
+         }
++    } else if app.sessions.is_empty() && !app.codex_hosts().is_empty() {
++        // Keep idle hosts inspectable without inventing a selectable agent.
++        let mut lines = Vec::new();
++        for host in app.codex_hosts().values() {
++            lines.push(Line::from(format!(
++                " Shared Codex PID {} ({}M){}",
++                host.pid,
++                host.mem_mb,
++                host.port_label(host.pid)
++            )));
++            for child in &host.children {
++                lines.push(Line::from(format!(
++                    " {:<6} {} {}{}",
++                    child.pid,
++                    child.command,
++                    fmt_mem_kb(child.mem_kb),
++                    host.port_label(child.pid)
++                )));
++            }
++        }
++        f.render_widget(Paragraph::new(lines), panel_chunks[2]);
+     }
+ }
+ 

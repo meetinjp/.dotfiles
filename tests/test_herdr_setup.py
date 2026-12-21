@@ -91,3 +91,40 @@ class HerdrSetupTests(unittest.TestCase):
         clone.write_text('{"custom":true}')
         first_run.accounts_layout(self.root)
         self.assertEqual(clone.read_text(), '{"custom":true}')
+
+    def test_existing_local_monitor_does_not_launch_another_process(self):
+        spaces = '{"spaces":[{"machine":null,"name":"Monitor"}]}'
+        with patch.object(first_run, 'app', return_value=spaces) as app:
+            first_run.open_monitor()
+            app.assert_called_once_with('ls')
+
+    def test_monitor_requires_verified_binary_and_ignores_remote_names(self):
+        binary = self.root / '.local/bin/abtop'
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b'patched')
+        metadata = self.root / '.local/share/abtop/dotfiles-build.json'
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text(json.dumps({'sha256': provision.digest(binary)}))
+        spaces = '{"spaces":[{"machine":"remote","name":"Monitor"}]}'
+        with patch.object(first_run, 'HOME', self.root), patch.object(
+                first_run, 'app', return_value=spaces) as app:
+            first_run.open_monitor()
+            command, action, args = app.call_args.args
+            self.assertEqual((command, action), ('do', 'space.new'))
+            self.assertEqual(json.loads(args)['argv'], [str(binary), '--mouse'])
+            self.assertFalse(json.loads(args)['focus'])
+            app.reset_mock()
+            binary.write_bytes(b'replaced')
+            with self.assertRaises(ValueError):
+                first_run.open_monitor()
+            app.assert_called_once_with('ls')
+
+    def test_unknown_abtop_build_is_preserved(self):
+        binary = self.root / 'abtop'
+        binary.write_text('unknown build')
+        binary.chmod(0o755)
+        with patch.object(provision, 'BIN', self.root), patch.object(
+                provision, 'SHARE', self.root / 'share'):
+            with self.assertRaisesRegex(ValueError, 'unknown abtop'):
+                provision.monitor(provision.Plan(), self.root)
+        self.assertEqual(binary.read_text(), 'unknown build')

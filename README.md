@@ -63,7 +63,9 @@ Existing hardware drivers, display managers, and power policy remain OS-owned.
 ### Herdr Desktop
 
 For a fresh Linux x86_64 workstation, run `./scripts/herdr/provision.py` as your
-desktop user. Requires Python 3.11+, Bash, Git, GNU Stow, curl and tar. This
+desktop user. Requires Python 3.11+, Bash, Git, GNU Stow, curl, tar, patch,
+a C linker, Rust 1.88+ and Cargo (tested with Rust 1.96). Use a temporary
+directory that allows execution. Set `TMPDIR=/var/tmp` if needed. This
 explicit installer verifies SHA-256 for Herdr Desktop 0.1.21 and Core 0.1.23,
 installs under `~/.local`, links the mod and adds a desktop menu entry. Keep
 the checkout in place. Install and sign in to your preferred agent separately.
@@ -83,6 +85,23 @@ sidebar. Switch layouts with `Ctrl+Shift+L`. This personal copy keeps your edits
 across upgrades. Takt checks usage using existing provider logins. Its meters
 show plan limits, not invoices. Setup leaves shell hooks, workers, scheduling
 and MCP configuration alone.
+
+On first launch the installer also opens a local **Monitor** space running
+`abtop --mouse` unless one already exists. Closing the window keeps terminals
+running. Press `q` in the monitor to stop it. Run `abtop --mouse` in the
+Monitor tab to restart it. Process termination is manual. Avoid uppercase
+`X` unless you intend to terminate all eligible orphan listeners.
+
+The installer verifies the abtop 0.5.5 source archive, applies the
+[local Rust patches](scripts/herdr/abtop) in order and runs a locked Cargo
+release build with two jobs by default (override with `CARGO_BUILD_JOBS`).
+`no-summaries.patch` disables sending session text to Claude for summaries
+and blocks the upstream self-updater. `codex-linux.patch` adds Linux Codex
+session detection, shared host accounting, process and port tracking, and
+safer process controls. The monitor still displays local session text.
+Shared host CPU and memory cannot be attributed to individual sessions.
+The installer records the build digest under `~/.local/share/abtop` and
+reuses matching builds. A stock binary would undo the privacy changes.
 
 The `herdr` package links the New Task window for an existing Herdr Desktop
 installation. Open the command palette with `Ctrl+Shift+P` and select **New Task**.
