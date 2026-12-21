@@ -23,8 +23,8 @@ launcher is backed up as `herdr-start.pre-dotfiles` if migrated. Conflicting
 files stop provisioning. Use the default Herdr config directory.
 
 Open **Herdr** from the desktop menu or run `~/.local/bin/herdr-start`.
-On first launch the helper binds `Ctrl+Shift+A` after Herdr generates its
-keymap. New installations start with the Changes panel available, telemetry
+On first launch the helper binds `Ctrl+Shift+A` for New Task and
+`Ctrl+Shift+M` for Monitor. New installations start with the Changes panel available, telemetry
 and sounds disabled. If setup fails, inspect `~/.config/herdr-app/dotfiles.log`
 and reopen the app to retry. Linking alone skips provisioning.
 
@@ -37,11 +37,16 @@ scheduling and MCP configuration alone.
 
 ### Existing installation
 
-`./install.sh herdr` links the New Task and Finish task mods. Open the command palette
+`./install.sh herdr` links the New Task, Finish task and Monitor mods. Open the command palette
 with `Ctrl+Shift+P` and select **New Task**. For a shortcut, add
 `"ctrl-shift-a": "mod.open:new-task"` to the `global` section of
 `~/.config/herdr-app/keys.json`. Herdr keeps customized keymaps across updates,
 so review new default shortcuts after upgrading.
+
+To upgrade an installation with a separate Monitor space, run
+`./scripts/herdr/provision.py` to install or verify the patched abtop build.
+With Herdr running, run `python3 -c 'from scripts.herdr.first_run import bind_monitor; bind_monitor()'`
+from the repository root. Quit the old abtop with `q` and close its tab.
 
 To update an existing `main-accounts` sidebar, link the mods and run
 `python3 -c 'from scripts.herdr.first_run import project_sidebar; project_sidebar()'`
@@ -66,7 +71,7 @@ reports the shell itself in the foreground.
 
 ## Finish a task
 
-1. Save your changes and stop agents, servers and other writers. Check **Monitor**
+1. Save your changes and stop agents, servers and other writers. Check **Monitor** (`Ctrl+Shift+M`)
    for background processes. Keep the worktree and branch idle during cleanup.
 2. Right-click the task in the project sidebar and choose **Finish task**.
    Verify the folder and branch or detached commit. The dialog counts files in
@@ -91,10 +96,12 @@ commit to be on the primary checkout's current local `main` or `master`.
 
 ## Monitor sessions
 
-On first launch the installer also opens a local **Monitor** space running
-`abtop --mouse` unless one already exists. Closing the window keeps terminals
-running. Press `q` in the monitor to stop it. Run `abtop --mouse` in the
-Monitor tab to restart it. Process termination is manual. Avoid uppercase
+Press `Ctrl+Shift+M` or choose **Toggle Monitor** in the command palette.
+The overlay starts one local `abtop --mouse` terminal shared across projects.
+Press the shortcut again, click **Hide** or click outside to hide it.
+Monitoring continues in the background, even after closing the Herdr window.
+Press `q` in Monitor to stop abtop. Opening Monitor again restarts it.
+Process termination is manual. Avoid uppercase
 `X` unless you intend to terminate all eligible orphan listeners.
 
 The installer verifies the abtop 0.5.5 source archive, applies the
@@ -231,20 +238,21 @@ again. If those details keep changing, it pauses for a manual retry. If HEAD
 changed, review the displayed commit IDs and choose **Check again** before
 resending.
 
-## Develop the task mods
+## Develop the Herdr mods
 
 Herdr runs the included `main.js` directly. Only contributors need TypeScript.
 After linking the package and starting Herdr Desktop, edit
-[`scripts/herdr/main.ts`](../scripts/herdr/main.ts) or
-[`scripts/herdr/finish-task/main.ts`](../scripts/herdr/finish-task/main.ts) and run
+[`scripts/herdr/main.ts`](../scripts/herdr/main.ts),
+[`scripts/herdr/finish-task/main.ts`](../scripts/herdr/finish-task/main.ts) or
+[`scripts/herdr/monitor/main.ts`](../scripts/herdr/monitor/main.ts) and run
 `./scripts/herdr/build.sh` with `tsc` on your PATH. Add `--watch` to rebuild
 on save or `--noEmit` to check types only. The build uses the installed
 mod's generated API declarations. Commit each TypeScript source with its
 generated `main.js`. Finish task also uses the Python helper beside its
 generated file. It runs only when previewing or confirming cleanup.
 
-Run `herdr-app check ~/.config/herdr-app/mods/new-task` and
-`herdr-app check ~/.config/herdr-app/mods/finish-task` after rebuilding.
-With Node.js and TypeScript installed, `./scripts/check.sh` compares both mods with a fresh build.
+After rebuilding, run `herdr-app check ~/.config/herdr-app/mods/monitor`
+or substitute the name of the mod you changed.
+With Node.js and TypeScript installed, `./scripts/check.sh` compares all three mods with a fresh build.
 On Linux it also tests the mod against disposable Git repositories. CI uses TypeScript 6.0.3
 and skips type checking because Herdr's native declarations are local.

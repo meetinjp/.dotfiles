@@ -1,0 +1,6 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "outDir": "../../../herdr/.config/herdr-app/mods/monitor" },
+  "files": ["main.ts"],
+  "include": ["../gpui-kit.d.ts"]
+}

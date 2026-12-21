@@ -140,9 +140,10 @@ def desktop(plan, work):
             plan.add(CONFIG / name, path)
     keys = CONFIG / 'keys.json'
     if keys.exists():
-        action = json.loads(keys.read_text()).get('global', {}).get('ctrl-shift-a')
-        if action is not None and action != 'mod.open:new-task':
-            raise ValueError(f'Preserved existing Ctrl+Shift+A in {keys}. Resolve the conflict first.')
+        bindings = json.loads(keys.read_text()).get('global', {})
+        for key, mod in [('ctrl-shift-a', 'new-task'), ('ctrl-shift-m', 'monitor')]:
+            if key in bindings and bindings[key] != f'mod.open:{mod}':
+                raise ValueError(f'Preserved existing {key} in {keys}. Resolve the conflict first.')
 
 
 def accounts(plan, work):

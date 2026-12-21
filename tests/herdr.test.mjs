@@ -15,7 +15,8 @@ function temporary(t) {
 	return dir;
 }
 
-for (const [mod, project] of [["new-task", "scripts/herdr"], ["finish-task", "scripts/herdr/finish-task"]]) {
+for (const mod of ["new-task", "finish-task", "monitor"]) {
+	const project = mod === "new-task" ? "scripts/herdr" : "scripts/herdr/" + mod;
 	nodeTest(mod + " distributed JavaScript matches its TypeScript source without a Herdr installation", t => {
 		const out = temporary(t);
 		const result = spawnSync("tsc", ["--project", project, "--noCheck", "--outDir", out],
@@ -109,7 +110,7 @@ async function fixture(t) {
 			const space = state.spaces.find(s => s.id === (args.space ?? "created"));
 			addTab(space, state.exit ? "zsh" : args.argv[0], args.name ?? args.tab, state.cwd);
 		},
-		props: () => ({}), closeOverlay: () => { state.closed = true; },
+		props: () => ({}), closeOverlay: () => { state.closed = true; }, openOverlay: null, hc: null,
 		checking: () => false, focused: () => state.focus ?? null, pickFolder: () => state.picked ?? null, theme: () => ({}),
 	};
 	// Use a private ES module graph so the normal Node loader checks every named import.
@@ -149,6 +150,67 @@ async function fixture(t) {
 	};
 	return { api, view, state, addTab, native, ...state };
 }
+
+test("Monitor verifies abtop, toggles across hot reload and restarts after quit", async t => {
+	const { home, native, state } = await fixture(t);
+	const entry = join(home, "monitor.mjs");
+	writeFileSync(entry, readFileSync(join(root, "herdr/.config/herdr-app/mods/monitor/main.js")));
+	let Monitor = (await import(pathToFileURL(entry))).default;
+	const binary = join(home, ".local/bin/abtop");
+	const name = "dotfiles-abtop";
+	state.terminals.push({ address: "remote/t1", state: "live", name, argv: [binary] });
+	let hash = "wrong", launches = 0, dialog, job;
+	const cx = { spawn(fn) { job = fn(); } };
+	native.readTextFile = () => '{"sha256":"patched"}';
+	native.exec = () => ({ code: 0, stdout: hash + "  " + binary });
+	native.hc = args => {
+		assert.deepEqual(args.slice(-5), ["--cwd", home, "--", binary, "--mouse"]);
+		assert.equal(args[args.indexOf("--name") + 1], name);
+		assert.ok(args.includes("--no-parent") && args.includes("--rm"));
+		const address = "t" + ++launches;
+		state.terminals.push({ address, state: "live", name, argv: [binary] });
+		return { code: 0, stdout: JSON.stringify({ address }) };
+	};
+	native.openOverlay = ({ layout }) => {
+		const [bar, body] = layout.children;
+		native.props = () => ({ overlay: "dialog", ...bar.content.props });
+		dialog = new Monitor();
+		dialog.init({}, cx);
+		dialog.terminal = body.content.terminal;
+		return "dialog";
+	};
+	native.closeOverlay = id => {
+		if (id === "dialog") { dialog.close(); dialog = undefined; }
+	};
+	async function toggle() {
+		native.props = () => ({ overlay: "launcher" });
+		new Monitor().init({}, cx);
+		await job;
+	}
+	await toggle();
+	assert.match(state.notifications.pop().body, /Cannot verify abtop/);
+	assert.equal(launches, 0);
+	hash = "patched";
+	await toggle();
+	assert.equal(dialog.terminal, "t1");
+	await toggle();
+	assert.equal(dialog, undefined);
+	await toggle();
+	assert.equal(dialog.terminal, "t1");
+	// Herdr recreates the title bar in place when the module reloads.
+	Monitor = (await import(pathToFileURL(entry).href + "?reload")).default;
+	dialog = new Monitor();
+	dialog.init({}, cx);
+	await toggle();
+	assert.equal(dialog, undefined);
+	await toggle();
+	assert.equal(dialog.terminal, "t1");
+	state.terminals.pop();
+	native.closeOverlay("dialog");
+	await toggle();
+	assert.equal(dialog.terminal, "t2");
+	assert.deepEqual(state.notifications, []);
+});
 
 async function finishFixture(t, { ignored = false, inUse = false } = {}) {
 	const { home, native, state, api, git, repo } = await fixture(t);

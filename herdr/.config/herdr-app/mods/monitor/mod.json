@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Monitor",
+  "overlay": { "kind": "window", "frame": "none" },
+  "palette": [
+    { "title": "Toggle Monitor", "command": "mod.open", "args": { "name": "monitor" }, "words": "abtop processes cpu memory ports" }
+  ]
+}

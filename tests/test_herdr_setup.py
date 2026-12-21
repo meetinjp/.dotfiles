@@ -119,32 +119,20 @@ class HerdrSetupTests(unittest.TestCase):
         first_run.accounts_layout(self.root)
         self.assertEqual(clone.read_text(), '{"custom":true}')
 
-    def test_existing_local_monitor_does_not_launch_another_process(self):
-        spaces = '{"spaces":[{"machine":null,"name":"Monitor"}]}'
-        with patch.object(first_run, 'app', return_value=spaces) as app:
-            first_run.open_monitor()
-            app.assert_called_once_with('ls')
-
-    def test_monitor_requires_verified_binary_and_ignores_remote_names(self):
-        binary = self.root / '.local/bin/abtop'
-        binary.parent.mkdir(parents=True)
-        binary.write_bytes(b'patched')
-        metadata = self.root / '.local/share/abtop/dotfiles-build.json'
-        metadata.parent.mkdir(parents=True)
-        metadata.write_text(json.dumps({'sha256': provision.digest(binary)}))
-        spaces = '{"spaces":[{"machine":"remote","name":"Monitor"}]}'
-        with patch.object(first_run, 'HOME', self.root), patch.object(
-                first_run, 'app', return_value=spaces) as app:
-            first_run.open_monitor()
-            command, action, args = app.call_args.args
-            self.assertEqual((command, action), ('do', 'space.new'))
-            self.assertEqual(json.loads(args)['argv'], [str(binary), '--mouse'])
-            self.assertFalse(json.loads(args)['focus'])
-            app.reset_mock()
-            binary.write_bytes(b'replaced')
+    def test_monitor_binds_on_demand_without_opening_a_space(self):
+        keys = self.root / 'keys.json'
+        keys.write_text('{"global":{"alt-1":"space.select:1"}}')
+        with patch.object(first_run, 'CONFIG', self.root), patch.object(first_run, 'app') as app:
+            first_run.bind_monitor()
+            app.assert_called_once_with('check', self.root / 'mods/monitor')
+            self.assertEqual(json.loads(keys.read_text())['global'], {
+                'alt-1': 'space.select:1', 'ctrl-shift-m': 'mod.open:monitor',
+            })
+            original = '{"global":{"ctrl-shift-m":"app.help"}}'
+            keys.write_text(original)
             with self.assertRaises(ValueError):
-                first_run.open_monitor()
-            app.assert_called_once_with('ls')
+                first_run.bind_monitor()
+            self.assertEqual(keys.read_text(), original)
 
     def test_unknown_abtop_build_is_preserved(self):
         binary = self.root / 'abtop'

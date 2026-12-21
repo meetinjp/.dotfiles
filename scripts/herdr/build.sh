@@ -11,11 +11,14 @@ cp "$mod/gpui-kit.d.ts" gpui-kit.d.ts
 for arg in "$@"; do
 	if [[ "$arg" == --watch || "$arg" == -w ]]; then
 		tsc --project finish-task "$@" &
-		watcher=$!
-		trap 'kill "$watcher" 2>/dev/null || true' EXIT
+		finish_watcher=$!
+		tsc --project monitor "$@" &
+		monitor_watcher=$!
+		trap 'kill "$finish_watcher" "$monitor_watcher" 2>/dev/null || true' EXIT
 		tsc --project . "$@"
 		exit
 	fi
 done
 tsc --project . "$@"
-exec tsc --project finish-task "$@"
+tsc --project finish-task "$@"
+exec tsc --project monitor "$@"

@@ -1,7 +1,6 @@
 """Finish setup once Herdr has generated its own defaults."""
 
 import fcntl
-import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -96,19 +95,9 @@ def project_sidebar():
     bind_shortcut(CONFIG / 'keys.json', 'layout:main-accounts', 'ctrl-shift-n', 'project-side.new')
 
 
-def open_monitor():
-    spaces = json.loads(app('ls'))['spaces']
-    if any(not s.get('machine') and s.get('name') == 'Monitor' for s in spaces):
-        return
-    binary = HOME / '.local/bin/abtop'
-    record = json.loads((HOME / '.local/share/abtop/dotfiles-build.json').read_text())
-    with binary.open('rb') as stream:
-        if hashlib.file_digest(stream, 'sha256').hexdigest() != record['sha256']:
-            raise ValueError('Refusing to launch a different abtop build.')
-    app('do', 'space.new', json.dumps({
-        'name': 'Monitor', 'folder': str(HOME), 'machine': '', 'tab': 'abtop',
-        'focus': False, 'argv': [str(binary), '--mouse'],
-    }))
+def bind_monitor():
+    app('check', CONFIG / 'mods/monitor')
+    bind_shortcut(CONFIG / 'keys.json', 'global', 'ctrl-shift-m', 'mod.open:monitor')
 
 
 def configure():
@@ -127,7 +116,7 @@ def configure():
     project_sidebar()
     if status['layout'] == 'main':
         app('do', 'layout.switch', '--name', 'main-accounts')
-    open_monitor()
+    bind_monitor()
 
 
 def main():
