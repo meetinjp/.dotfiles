@@ -120,6 +120,18 @@ class ProtonSyncTests(unittest.TestCase):
         self.assertEqual({path.name: path.read_bytes() for path in self.state.glob('*.lst')},
                          baseline)
 
+    def test_dependency_and_cache_folders_stay_local(self):
+        self.initialize()
+        for folder in ('app/node_modules/pkg', 'scripts/__pycache__'):
+            (self.local / folder).mkdir(parents=True)
+            (self.local / folder / 'file.txt').write_text('generated\n')
+        (self.local / 'notes.txt').write_text('keep\n')
+        result = self.helper()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.remote / 'notes.txt').is_file())
+        self.assertFalse((self.remote / 'app/node_modules').exists())
+        self.assertFalse((self.remote / 'scripts/__pycache__').exists())
+
     def test_local_deletion_propagates_to_cloud(self):
         self.initialize()
         (self.local / 'keep-0.txt').unlink()

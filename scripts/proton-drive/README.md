@@ -69,6 +69,7 @@ Put your chosen files in `~/ProtonDrive`, then preview the first sync:
 rclone bisync ~/ProtonDrive proton:LinuxSync \
   --workdir "${XDG_STATE_HOME:-$HOME/.local/state}/rclone/bisync" \
   --check-access --protondrive-enable-caching=false --verbose \
+  --exclude '**/node_modules/**' --exclude '**/__pycache__/**' \
   --resync --dry-run
 ```
 
@@ -78,6 +79,7 @@ Review the output, then initialize using the same command without `--dry-run`:
 rclone bisync ~/ProtonDrive proton:LinuxSync \
   --workdir "${XDG_STATE_HOME:-$HOME/.local/state}/rclone/bisync" \
   --check-access --protondrive-enable-caching=false --verbose \
+  --exclude '**/node_modules/**' --exclude '**/__pycache__/**' \
   --resync
 ```
 
@@ -94,7 +96,8 @@ proton-sync            # Apply changes in both directions.
 
 The helper refuses to run without the local folder and access marker. It
 disables Proton metadata caching so changes made through another client are
-visible during the run. Bisync state stays outside the disposable cache in
+visible during the run, and it never syncs `node_modules` or `__pycache__`
+folders. Bisync state stays outside the disposable cache in
 `${XDG_STATE_HOME:-$HOME/.local/state}/rclone/bisync`; preserve that directory
 between runs. Credentials, sync state, and synced data stay outside Git.
 

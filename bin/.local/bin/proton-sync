@@ -9,6 +9,7 @@ Usage: proton-sync [--dry-run]
 
 Sync ~/ProtonDrive with the LinuxSync folder on the rclone remote proton:.
 Changes and deletions propagate in both directions. Keep a separate backup.
+node_modules and __pycache__ folders are never synced.
 
   --dry-run, -n  Preview changes without copying or deleting files.
   --help, -h     Show this help.
@@ -47,4 +48,5 @@ umask 077
 mkdir -p "$state_dir"
 exec rclone bisync "$sync_dir" proton:LinuxSync \
 	--workdir "$state_dir" --check-access \
-	--protondrive-enable-caching=false --verbose "${extra_args[@]}"
+	--protondrive-enable-caching=false --verbose "${extra_args[@]}" \
+	--exclude '**/node_modules/**' --exclude '**/__pycache__/**'
