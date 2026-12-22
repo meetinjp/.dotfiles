@@ -1,0 +1,48 @@
+--- a/main.js
++++ b/main.js
+@@ -4,3 +4,3 @@
+ import { v_flex, h_flex } from "gpui-base";
+-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
++import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, openOverlay, closeOverlay, props, window, layout } from "herdr";
+
+@@ -135,3 +135,3 @@
+   since(a) {
+-    return this.changed[a.address]?.at ?? 0;
++    return a.since ?? this.changed[a.address]?.at ?? 0;
+   }
+@@ -201,3 +201,7 @@
+       .hover((s) => s.bg(t.hover))
+-      .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))
++      .on_click(() => {
++        closeOverlay(props().overlay);
++        if (this.listed.has(k.address)) run("pane.focus", { terminal: k.address });
++        else this.peek(k.address);
++      })
+       .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
+@@ -224,3 +228,3 @@
+     if (props()?.sortMenu) return this.sortMenu(t);
+-    const collapsed = narrow();
++    const collapsed = false;
+     const sort = sortOf();
+@@ -248,4 +252,2 @@
+     list = [...pinned, ...rest];
+-    setAgentOrder(list.map((a) => a.address));
+-
+     const withKids = (a, i) => {
+@@ -363,3 +365,6 @@
+         })
+-        .on_click(() => run("pane.focus", { pane: a.pane }))
++        .on_click(() => {
++          closeOverlay(props().overlay);
++          run("pane.focus", { pane: a.pane });
++        })
+         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
+--- a/mod.json
++++ b/mod.json
+@@ -3,2 +3,6 @@
+   "title": "Agents",
++  "overlay": { "kind": "dialog", "width": 720, "height": 0.65 },
++  "palette": [
++    { "title": "Toggle Agents Dashboard", "command": "mod.open", "args": { "name": "agent-dashboard" } }
++  ],
+   "cloned_from": {

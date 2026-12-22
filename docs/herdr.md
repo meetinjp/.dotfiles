@@ -23,8 +23,8 @@ launcher is backed up as `herdr-start.pre-dotfiles` if migrated. Conflicting
 files stop provisioning. Use the default Herdr config directory.
 
 Open **Herdr** from the desktop menu or run `~/.local/bin/herdr-start`.
-On first launch the helper binds `Ctrl+Shift+A` for New Task and
-`Ctrl+Shift+M` for Monitor. New installations start with the Changes panel available, telemetry
+On first launch the helper binds `Ctrl+Shift+A` for New Task, `Ctrl+Shift+D` for
+the Agents dashboard and `Ctrl+Shift+M` for Monitor. New installations start with the Changes panel available, telemetry
 and sounds disabled. If setup fails, inspect `~/.config/herdr-app/dotfiles.log`
 and reopen the app to retry. Linking alone skips provisioning.
 
@@ -48,9 +48,17 @@ To upgrade an installation with a separate Monitor space, run
 With Herdr running, run `python3 -c 'from scripts.herdr.first_run import bind_monitor; bind_monitor()'`
 from the repository root. Quit the old abtop with `q` and close its tab.
 
-To update an existing `main-accounts` sidebar, link the mods and run
-`python3 -c 'from scripts.herdr.first_run import project_sidebar; project_sidebar()'`
-from the repository root with Herdr running.
+To update an existing `main-accounts` sidebar, link the mods first.
+If the old project picker creates an Agents tab, move the old
+`~/.config/herdr-app/mods/project-side` directory outside `mods` as a backup
+before regenerating it. Run this from the repository root with Herdr open.
+
+```sh
+python3 -c 'from scripts.herdr.first_run import project_sidebar, bind_dashboard; project_sidebar(); bind_dashboard()'
+```
+
+In existing projects with only an Agents tab, open a terminal with
+`Ctrl+Shift+T` before closing the old tab.
 
 The expanded sidebar groups local projects by folder. **Work** covers
 `~/work`, **Personal** covers `~/personal`, and **Other** holds the rest.
@@ -67,18 +75,17 @@ Existing colors stay assigned. The sidebar gives new spaces a least-used color.
 
 1. In `main-accounts`, click **+** beside **Spaces** or press `Ctrl+Shift+N`.
    Choose a local project folder. Selecting an open folder reuses its space.
-2. On the **Agents** tab, press `Ctrl+Shift+A`. Choose Claude Code or Codex.
+2. From the project terminal, press `Ctrl+Shift+A`. Choose Claude Code or Codex.
 3. Describe the task or paste a Trello card link. For an interactive session,
    leave the input blank and turn off all optional requests.
 4. Review the base commit and branch, then select **Start Task**. Optional
    requests go to the agent even when the description is blank. Trello access
    requires the selected agent's MCP connection.
 
-The **Agents** tab shows all projects in Priority order by default. Press
-`Ctrl+Shift+T` for a shell. The command palette's **New space** opens a regular
-terminal. The project picker uses a private copy of Herdr's Spaces sidebar.
-It closes the temporary shell only after the Agents tab appears and Herdr
-reports the shell itself in the foreground.
+New project spaces open a shell in the selected folder. Use it to inspect
+`git status`, update a clean default branch with `git pull --ff-only` and
+review merged work. Keep task edits, dependency installs, tests and dev
+servers in their own worktrees. Press `Ctrl+Shift+T` for another shell.
 
 ## Finish a task
 
@@ -108,6 +115,10 @@ For a detached worktree, **Finish task** keeps all branches and requires the
 commit to be on the primary checkout's current local `main` or `master`.
 
 ## Monitor sessions
+
+Press `Ctrl+Shift+D` from any space or choose **Toggle Agents Dashboard**.
+The dashboard shows agents across projects, even with the sidebar collapsed.
+Click an agent to jump to its pane. Press the shortcut again or `Esc` to dismiss.
 
 Press `Ctrl+Shift+M` or choose **Toggle Monitor** in the command palette.
 The overlay starts one local `abtop --mouse` terminal shared across projects.

@@ -3,9 +3,9 @@
 @@ -2,3 +2,3 @@
  import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 -import { agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
-+import { exec, nextCommand, notify, panes, pickFolder, terminals, agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
++import { nextCommand, notify, pickFolder, agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
  import { AgentList, groupedBySpace } from "./agents.js";
-@@ -9,2 +9,50 @@
+@@ -9,2 +9,20 @@
  export default class SheetSide extends View {
 +  openProject(cx) {
 +    if (this.opening) return;
@@ -15,38 +15,8 @@
 +        const folder = await pickFolder({ prompt: "Open project" });
 +        if (!folder) return;
 +        const existing = spaces().find(s => !s.machine && s.folder === folder);
-+        if (existing) {
-+          const tabs = new Set(existing.tabs.map(t => t.id));
-+          const dashboard = panes().find(p => tabs.has(p.tab) && p.mod === "agents");
-+          run("space.select", { id: existing.id });
-+          if (dashboard) run("tab.select", { id: dashboard.tab });
-+          return;
-+        }
-+
-+        // The CLI returns the exact IDs. Never act on the currently selected space.
-+        const create = async (command, args) => {
-+          const r = await exec("herdr-app", ["do", command, JSON.stringify(args)]);
-+          if (r.code !== 0) throw new Error(r.stderr || r.stdout || command + " failed");
-+          return JSON.parse(r.stdout);
-+        };
-+        const first = await create("space.new", { machine: "", folder, focus: false });
-+        if (!first.space || !first.tab || !first.terminal) throw new Error("Missing project space details.");
-+        const dashboard = await create("tab.new", { space: first.space, mod: "agents", name: "Agents" });
-+        // Only retire the initial shell once the built-in panel is present.
-+        for (let i = 0; i < 20; i++) {
-+          await cx.sleep(100);
-+          const all = panes();
-+          const shell = all.find(p => p.tab === first.tab && p.terminal === first.terminal);
-+          const terminal = terminals().find(t => t.address === first.terminal);
-+          if (!shell || shell.focused) return;
-+          if (!all.some(p => p.pane === dashboard.pane && p.mod === "agents")) continue;
-+          if (shell.program.shell && terminal?.state === "live" &&
-+              terminal.pid > 0 && terminal.foreground?.pid === terminal.pid) {
-+            run("pane.close", { pane: shell.pane });
-+            return;
-+          }
-+        }
-+        notify({ title: "Kept the initial terminal", body: "Check it before closing it." });
++        if (existing) run("space.select", { id: existing.id });
++        else run("space.new", { machine: "", folder });
 +      } catch (error) {
 +        notify({ title: "Could not open project", body: String(error), level: "error" });
 +      } finally {
@@ -56,7 +26,7 @@
 +  }
 +
    init(_props, cx) {
-@@ -17,2 +65,7 @@
+@@ -17,2 +35,7 @@
        this.scroll = ScrollHandle.new();
 +      if (persist) cx.spawn(async cx => {
 +        for (;;) {
@@ -64,7 +34,7 @@
 +        }
 +      });
      } else if (this.part === "agents") {
-@@ -119,3 +172,3 @@
+@@ -119,3 +142,3 @@
          .when(narrow, el => el.justify_center().px(0))
 -        .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new"))))
 +        .child(this.button(t, "sheet-new-space", "plus", "Open project", (_, cx) => this.openProject(cx))))

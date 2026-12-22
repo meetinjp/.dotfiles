@@ -119,6 +119,30 @@ class HerdrSetupTests(unittest.TestCase):
         first_run.accounts_layout(self.root)
         self.assertEqual(clone.read_text(), '{"custom":true}')
 
+    def test_dashboard_uses_a_private_clone_and_preserves_other_shortcuts(self):
+        keys = self.root / 'keys.json'
+        keys.write_text('{"global":{"ctrl-shift-d":"app.help"}}')
+        panel = self.root / 'mods/agent-dashboard'
+        panel.mkdir(parents=True)
+        manifest = panel / 'mod.json'
+        manifest.write_text('{}')
+        with patch.object(first_run, 'CONFIG', self.root), patch.object(first_run, 'app') as app, \
+                patch.object(first_run.subprocess, 'run') as command:
+            with self.assertRaisesRegex(ValueError, 'unrelated mod'):
+                first_run.bind_dashboard()
+            command.assert_not_called()
+            manifest.write_text('{"cloned_from":{"name":"agents"}}')
+            command.return_value.returncode = 0
+            with self.assertRaisesRegex(ValueError, 'ctrl-shift-d'):
+                first_run.bind_dashboard()
+            self.assertEqual(json.loads(keys.read_text())['global']['ctrl-shift-d'], 'app.help')
+            keys.write_text('{"global":{"alt-1":"space.select:1"}}')
+            first_run.bind_dashboard()
+            app.assert_called_with('check', panel)
+            self.assertEqual(json.loads(keys.read_text())['global'], {
+                'alt-1': 'space.select:1', 'ctrl-shift-d': 'mod.open:agent-dashboard',
+            })
+
     def test_monitor_binds_on_demand_without_opening_a_space(self):
         keys = self.root / 'keys.json'
         keys.write_text('{"global":{"alt-1":"space.select:1"}}')

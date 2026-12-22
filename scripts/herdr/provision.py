@@ -141,7 +141,8 @@ def desktop(plan, work):
     keys = CONFIG / 'keys.json'
     if keys.exists():
         bindings = json.loads(keys.read_text()).get('global', {})
-        for key, mod in [('ctrl-shift-a', 'new-task'), ('ctrl-shift-m', 'monitor')]:
+        for key, mod in [('ctrl-shift-a', 'new-task'), ('ctrl-shift-d', 'agent-dashboard'),
+                         ('ctrl-shift-m', 'monitor')]:
             if key in bindings and bindings[key] != f'mod.open:{mod}':
                 raise ValueError(f'Preserved existing {key} in {keys}. Resolve the conflict first.')
 

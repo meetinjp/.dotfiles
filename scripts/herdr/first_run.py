@@ -63,6 +63,22 @@ def accounts_layout(directory):
     return True
 
 
+def patched_mod(source, name, *patches):
+    panel = CONFIG / 'mods' / name
+    if not panel.exists():
+        app('do', 'mod.clone', json.dumps({'name': source, 'as': name}))
+    manifest = json.loads((panel / 'mod.json').read_text())
+    if manifest.get('cloned_from', {}).get('name') != source:
+        raise ValueError(f'Preserved unrelated mod: {panel}')
+    for filename in patches:
+        patch = ['patch', '-s', '-F0', '-p1', '-i', Path(__file__).with_name(filename)]
+        applied = subprocess.run([*patch, '--dry-run', '--force', '--reverse'], cwd=panel, capture_output=True)
+        if applied.returncode:
+            subprocess.run([*patch, '--dry-run', '--forward', '--batch'], cwd=panel, check=True)
+            subprocess.run([*patch, '--forward', '--batch'], cwd=panel, check=True)
+    app('check', panel)
+
+
 def project_sidebar():
     # Keep the built-in sidebar intact. Only the Spaces block uses this clone.
     path = CONFIG / 'layouts/main-accounts.json'
@@ -75,24 +91,18 @@ def project_sidebar():
     if content.get('mod') not in ('sheet-side', 'project-side'):
         raise ValueError(f'Expected the Herdr Spaces sidebar in {path}')
 
-    panel = CONFIG / 'mods/project-side'
-    if not panel.exists():
-        app('do', 'mod.clone', '{"name":"sheet-side","as":"project-side"}')
-    manifest = json.loads((panel / 'mod.json').read_text())
-    if manifest.get('cloned_from', {}).get('name') != 'sheet-side':
-        raise ValueError(f'Preserved unrelated mod: {panel}')
     app('check', CONFIG / 'mods/finish-task')
-    for name in ('project-side.patch', 'finish-menu.patch', 'space-colors.patch', 'project-groups.patch'):
-        patch = ['patch', '-s', '-F0', '-p1', '-i', Path(__file__).with_name(name)]
-        applied = subprocess.run([*patch, '--dry-run', '--force', '--reverse'], cwd=panel, capture_output=True)
-        if applied.returncode:
-            subprocess.run([*patch, '--dry-run', '--forward', '--batch'], cwd=panel, check=True)
-            subprocess.run([*patch, '--forward', '--batch'], cwd=panel, check=True)
-    app('check', panel)
+    patched_mod('sheet-side', 'project-side', 'project-side.patch', 'finish-menu.patch',
+                'space-colors.patch', 'project-groups.patch')
     if content['mod'] != 'project-side':
         content['mod'] = 'project-side'
         replace_json(path, original, layout)
     bind_shortcut(CONFIG / 'keys.json', 'layout:main-accounts', 'ctrl-shift-n', 'project-side.new')
+
+
+def bind_dashboard():
+    patched_mod('agents', 'agent-dashboard', 'agent-dashboard.patch')
+    bind_shortcut(CONFIG / 'keys.json', 'global', 'ctrl-shift-d', 'mod.open:agent-dashboard')
 
 
 def bind_monitor():
@@ -114,6 +124,7 @@ def configure():
     bind_shortcut(CONFIG / 'keys.json')
     accounts_layout(CONFIG / 'layouts')
     project_sidebar()
+    bind_dashboard()
     if status['layout'] == 'main':
         app('do', 'layout.switch', '--name', 'main-accounts')
     bind_monitor()
