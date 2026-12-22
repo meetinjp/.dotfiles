@@ -37,7 +37,8 @@ scheduling and MCP configuration alone.
 
 ### Existing installation
 
-`./install.sh herdr` links the New Task, Finish task and Monitor mods. Open the command palette
+`./install.sh herdr` links the New Task, Finish task and Monitor mods and the
+Herdr Color Shapes font. Reopen Herdr to load the font. Open the command palette
 with `Ctrl+Shift+P` and select **New Task**. For a shortcut, add
 `"ctrl-shift-a": "mod.open:new-task"` to the `global` section of
 `~/.config/herdr-app/keys.json`. Herdr keeps customized keymaps across updates,
@@ -205,6 +206,16 @@ is still empty before calling Git. If checkout fails without registering a
 worktree, New Task only tries to remove its unchanged, empty directory.
 
 ## Troubleshooting
+
+### Dotted circles instead of color emoji
+
+Herdr 0.1.21 on Linux can draw colored circles and squares with monochrome
+patterns. The Herdr package includes [12 glyphs from Noto Color Emoji 2.047](../herdr/.config/herdr-app/fonts/)
+under the SIL Open Font License. Only Herdr loads this font.
+
+The subset retains the original glyph IDs for `U+1F7E0` through `U+1F7EB`.
+It uses the `Noto Sans Symbols` fallback alias to load before `Noto Sans Symbols2`
+and keeps the `NotoColorEmoji` PostScript name for color rendering.
 
 ### Checkout errors
 
