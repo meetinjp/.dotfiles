@@ -1,7 +1,7 @@
 # Herdr Desktop
 
-Open a project in its own space. Each task gets a Git worktree, a branch and
-a separate Codex or Claude Code session.
+Open a project in its own space. Git tasks get a branch and worktree.
+Tasks outside Git open Codex or Claude Code in a new tab sharing the original files.
 
 ## Install on Linux x86_64
 
@@ -79,9 +79,25 @@ Existing colors stay assigned. The sidebar gives new spaces a least-used color.
 2. From the project terminal, press `Ctrl+Shift+A`. Choose Claude Code or Codex.
 3. Describe the task or paste a Trello card link. For an interactive session,
    leave the input blank and turn off all optional requests.
-4. Review the base commit and branch, then select **Start Task**. Optional
+4. Review the base commit and branch or the shared folder, then select **Start Task**. Optional
    requests go to the agent even when the description is blank. Trello access
    requires the selected agent's MCP connection.
+
+### Shared folders
+
+Outside a Git repository, **New Task** shows **Shared folder**. The agent
+works directly in the displayed folder. Herdr creates no copies or branches.
+Herdr reuses an open local space for that folder, including one opened
+through a symlink. After `cd` into a subfolder,
+it can reuse the project space. Outside the project it creates a local space
+if the folder has none. If the folder is replaced before launch, select it again.
+Avoid having multiple agents edit the same files at once.
+
+Check the new tab for startup errors, as you would with the **+** menu.
+Exit the agent and close its tab when done. Your files stay in place.
+**Finish task** applies only to worktrees.
+
+### Git projects
 
 New project spaces open a shell in the selected folder. Use it to inspect
 `git status`, update a clean default branch with `git pull --ff-only` and
@@ -144,14 +160,15 @@ reuses matching builds. A stock binary would undo the privacy changes.
 
 ### Repository
 
-When a remote terminal has focus, choose a local folder manually. **Start Task**
-stays disabled until Herdr finds a local repository with a usable base commit.
+When a remote terminal has focus, choose a local folder manually. Inside Git,
+**Start Task** stays disabled until Herdr finds a usable base commit.
 For local terminals, New Task reads the foreground process's directory from
 Linux `/proc` on opening and checks it again before checkout. If the directory
 changes or cannot be verified, use **Choose folder**. Manual selections stay
 independent of the terminal. For both selection methods, New Task checks
 which repository owns the selected folder again before checkout. If a
 subfolder became a separate repository, select it again to confirm the target.
+Shared folders also require reselection if they become part of a repository.
 
 ### Default agent
 

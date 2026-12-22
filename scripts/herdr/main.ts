@@ -11,7 +11,9 @@ type Agent = "claude" | "codex";
 type TaskOptions = Partial<Record<"install" | "server" | "create", boolean>>;
 type Base = { dir: string; sha: string; name: string };
 type Branches = { local: Set<string>; remote: Set<string>; prefixes: Set<string> };
+type SharedFolder = { shared: true; selected: string; primary: string; identity: string };
 type Project = {
+	shared?: false;
 	selected: string;
 	primary: string;
 	current: string;
@@ -118,7 +120,7 @@ export default class NewTask extends View {
 	private readonly fallback = Date.now().toString(36);
 	private options: TaskOptions = {};
 	private agent: Agent = "claude";
-	private project: Project | null = null;
+	private project: Project | SharedFolder | null = null;
 	private sourceTerminal?: string;
 	private error = "";
 	private base = 0;
@@ -142,7 +144,7 @@ export default class NewTask extends View {
 		const folder = localFolder();
 		const focus = focused();
 		if (folder) this.load(cx, folder, spaces().find(s => s.active)?.folder, focus?.shown ?? focus?.terminal ?? undefined);
-		else this.error = "Choose a local Git project.";
+		else this.error = "Choose a local project folder.";
 		cx.timer.after(120, () => { if (!this.starting && !this.pending) this.input.focus(); });
 	}
 
@@ -165,7 +167,7 @@ export default class NewTask extends View {
 	private load(cx: Context, folder?: string, spaceFolder?: string, terminal?: string) {
 		this.discovery = cx.spawn(async cx => {
 			try {
-				const path = terminal ? await terminalFolder(terminal) : folder || await pickFolder({ prompt: "Choose a Git repository" });
+				const path = terminal ? await terminalFolder(terminal) : folder || await pickFolder({ prompt: "Choose a project folder" });
 				if (!path) return;
 				this.sourceTerminal = terminal;
 				this.project = null;
@@ -185,28 +187,61 @@ export default class NewTask extends View {
 		});
 	}
 
+	private async checkTerminal(selected: string) {
+		if (this.sourceTerminal && await terminalFolder(this.sourceTerminal) !== selected) {
+			throw new Error("Terminal directory changed. Choose a folder or reopen New Task.");
+		}
+	}
+
 	private async prepare(project: Project, text: string) {
 		const selected = project.bases[this.base];
 		// A subfolder can become a separate repository while the dialog is open.
 		const fresh = await projectAt(project.selected);
-		if (fresh.current !== project.current || fresh.common !== project.common || fresh.primary !== project.primary) {
+		if (fresh.shared || fresh.current !== project.current || fresh.common !== project.common || fresh.primary !== project.primary) {
 			throw new Error("Repository changed. Choose the folder again.");
 		}
 		// Recheck aliases discovered by Git on earlier attempts in this dialog.
 		for (const alias of project.aliases) await reserveAlias(fresh, alias);
 		this.project = fresh;
 		this.base = requireBase(fresh.bases, selected);
-		if (this.sourceTerminal && await terminalFolder(this.sourceTerminal) !== project.selected) {
-			throw new Error("Terminal directory changed. Choose a folder or reopen New Task.");
-		}
+		await this.checkTerminal(project.selected);
 		return checkout(fresh, selected, branchName(text, this.fallback), folder => { this.creating = folder; });
+	}
+
+	private async openShared({ selected, primary, identity }: SharedFolder, agent: Program, task: string) {
+		// Resolve aliases in one call only when no local space matches by name.
+		const folders = spaces().filter(s => !s.machine && s.folder).map(s => s.folder);
+		const roots = new Map<string, string>();
+		if (folders.length && !folders.includes(selected) && !folders.includes(primary)) {
+			const result = await exec("realpath", ["-mz", "--", ...folders], { cwd: home(), timeout: 5000 });
+			const paths = result.stdout.split("\0");
+			if (result.code !== 0 || paths.length !== folders.length + 1) throw new Error("Cannot resolve project folders.");
+			folders.forEach((folder, i) => roots.set(folder, paths[i]));
+		}
+		const location = await projectLocation(selected);
+		if (typeof location === "string" || location.primary !== primary || location.identity !== identity) {
+			throw new Error("Project folder changed. Choose the folder again.");
+		}
+		await this.checkTerminal(selected);
+		// Prefer the folder's own space. After cd, only reuse a source space containing it.
+		const local = spaces().filter(s => !s.machine);
+		const sourceTab = panes().find(p => p.terminal === this.sourceTerminal)?.tab;
+		const source = local.find(s => s.tabs.some(tab => tab.id === sourceTab));
+		const root = source && roots.get(source.folder);
+		const target = local.find(s => s.folder === selected || s.folder === primary)
+			?? local.find(s => roots.get(s.folder) === primary)
+			?? (root && inCheckout(primary, root) ? source : undefined);
+		const launch = { argv: agent.run, ...(task ? { task } : {}) };
+		if (target) run("tab.new", { ...launch, space: target.id, folder: primary });
+		// Keep the picked path for sidebar grouping and future agent defaults.
+		else run("space.new", { ...launch, machine: "", folder: selected });
 	}
 
 	private start(cx: Context, resend = false) {
 		const project = this.project;
 		if (!project || this.buttonDisabled("start")) return;
 		const text = this.input.value().trim();
-		const task = promptFor(text, this.options);
+		const task = promptFor(text, this.options, project.shared);
 		this.starting = true;
 		this.input.blur();
 		this.handle.focus();
@@ -218,18 +253,22 @@ export default class NewTask extends View {
 				const previous = resend ? undefined : this.pending?.launchTab;
 				const agent = previous?.agent ?? (await knownAgents()).find(a => a.key === this.agent && a.installed);
 				if (!agent) throw new Error("Herdr could not find " + this.agent + " on this machine.");
-				if (!this.pending) {
-					this.pending = { ...await this.prepare(project, text), task };
-					if (this.pending.warning) throw new Error(this.pending.warning);
+				if (project.shared) {
+					await this.openShared(project, agent, task);
+				} else {
+					if (!this.pending) {
+						this.pending = { ...await this.prepare(project, text), task };
+						if (this.pending.warning) throw new Error(this.pending.warning);
+					}
+					const action = await verifyLaunch(project, this.pending, !!previous);
+					this.pending.warning = undefined;
+					await openSpace(cx, this.pending, agent, action);
 				}
-				const action = await verifyLaunch(project, this.pending, !!previous);
-				this.pending.warning = undefined;
-				await openSpace(cx, this.pending, agent, action);
 				this.starting = false;
 				closeOverlay(props().overlay);
 			} catch (error) {
 				this.creating = undefined;
-				if (error instanceof BaseChanged && this.project) {
+				if (error instanceof BaseChanged && this.project && !this.project.shared) {
 					this.base = error.index;
 					if (error.bases.length) this.project.bases = error.bases;
 					else this.project = null;
@@ -279,11 +318,11 @@ export default class NewTask extends View {
 		const proposed = branchName(text, this.fallback);
 		const project = this.project;
 		const pending = this.pending;
-		const bases = project?.bases ?? [];
+		const bases = project && !project.shared ? project.bases : [];
 		const labels = baseLabels(bases);
 		const label = this.starting ? "Working…" : this.discovery ? "Loading…"
 			: pending?.launchTab ? "Check again" : pending?.warning ? "Launch anyway" : pending ? "Retry launch" : "Start Task";
-		const { hint, preview } = taskLabels(text, this.options);
+		const { hint, preview } = taskLabels(text, this.options, project?.shared);
 		const dialog = v_flex().id("new-task").w_full().p(20).gap(14).bg(t.popover).text_color(t.foreground)
 			.text_size(13).track_focus(this.handle).on_key_down((e, cx) => {
 				if (e.key === "escape") { cx.stop_propagation(); this.cancel(); }
@@ -296,7 +335,8 @@ export default class NewTask extends View {
 				.child(this.button(t, "cancel", "Close", () => this.cancel())));
 		return dialog
 			.when(!pending, el => el.child(row()
-				.child(div().flex_1().truncate().child(project?.primary.replace(home(), "~") || "Select a project"))
+				.child(div().flex_1().truncate().child(project?.primary.replace(home(), "~") || "Select a project")
+					.tooltip(project?.primary ?? "Choose a project folder"))
 				.child(this.button(t, "choose", "Choose folder", cx => this.load(cx)))))
 			.child(row().child(note("Agent"))
 				.child(this.button(t, "claude", "Claude Code", () => { this.agent = "claude"; }, this.agent === "claude"))
@@ -309,12 +349,17 @@ export default class NewTask extends View {
 						.child(div().flex_1().truncate().child(preview))
 					: Input.new(this.input).h(44).px(12).rounded(8).border_1().border_color(t.accent)
 						.bg(t.background).text_color(t.foreground))
-				.child(row().child(note("Branch")).child(div().flex_1().truncate().font_medium()
-					.child(project ? availableName(proposed, project) : proposed)))
-				.child(row().h(32).child(note("From")).children(bases.map((b, i) =>
-					this.button(t, "base-" + i, labels[i], () => { this.base = i; }, this.base === i)
-						.tooltip(b.name + " · " + b.sha.slice(0, 8)))))
-				.child(note("Committed files only · " + (project?.bases[this.base].sha.slice(0, 8) ?? "—")))
+				.when(!!project?.shared, el => el
+					.child(div().font_medium().child("Shared folder. Changes affect original files."))
+					.child(row().h(32).child("Avoid editing the same files in multiple tabs."))
+					.child(note("No Git worktree. Close the tab when done.")))
+				.when(!project?.shared, el => el
+					.child(row().child(note("Branch")).child(div().flex_1().truncate().font_medium()
+						.child(project && !project.shared ? availableName(proposed, project) : proposed)))
+					.child(row().h(32).child(note("From")).children(bases.map((b, i) =>
+						this.button(t, "base-" + i, labels[i], () => { this.base = i; }, this.base === i)
+							.tooltip(b.name + " · " + b.sha.slice(0, 8)))))
+					.child(note("Committed files only · " + (bases[this.base]?.sha.slice(0, 8) ?? "—"))))
 				.child(note("Optional requests for the agent"))
 				.child(row().child(this.toggle(t, "install", "Install dependencies")).child(this.toggle(t, "server", "Start dev server"))
 					.when(!card(text) && !!text, row => row.child(this.toggle(t, "create", "Create Trello card")))))
@@ -554,22 +599,23 @@ function branchName(text: string, fallback: string) {
 	return type + "/" + slug.replace(/^(fix|bug|add|refactor|docs|test|chore|research)-/, "");
 }
 
-function promptFor(text: string, options: TaskOptions) {
+function promptFor(text: string, options: TaskOptions, shared = false) {
 	const link = card(text);
 	const parts = [];
 	if (link) parts.push("Read this Trello card through MCP and implement it. If inaccessible, stop and ask. " + text);
 	else if (text) parts.push("Task\n" + text);
-	if (options.install) parts.push("Install project dependencies following the repository instructions, keeping lockfiles unchanged.");
+	if (options.install) parts.push("Install project dependencies following the " + (shared ? "project" : "repository") + " instructions, keeping lockfiles unchanged.");
 	if (options.server) parts.push("Start the development server on available ports without stopping other tasks.");
 	if (options.create && !link) parts.push("Check Trello for an existing task first. If none matches, create one following project rules.");
 	if (!parts.some(Boolean)) return "";
 	if (link || !options.create) parts.push("Do not write to Trello.");
-	parts.push("Work in this checkout only. Verify your changes. No commits, pushes or PRs without approval.");
+	parts.push((shared ? "Work in this shared folder only. Preserve unrelated edits. Do not initialize Git."
+		: "Work in this checkout only.") + " Verify your changes. No commits, pushes or PRs without approval.");
 	return parts.filter(Boolean).join("\n");
 }
 
-function taskLabels(text: string, options: TaskOptions) {
-	if (text) return { hint: "One new worktree and space", preview: text };
+function taskLabels(text: string, options: TaskOptions, shared = false) {
+	if (text) return { hint: shared ? "New tab in the shared folder" : "One new worktree and space", preview: text };
 	if (promptFor(text, options)) return { hint: "Agent will receive the selected requests", preview: "Selected requests only" };
 	return { hint: "Leave blank for an interactive session", preview: "Interactive session" };
 }
@@ -722,14 +768,14 @@ async function repositoryAt(current: string) {
 	return { primary, common, entries, projectKey };
 }
 
-async function defaultAgent(project: Project, spaceFolder?: string): Promise<Agent> {
+async function defaultAgent(project: Project | SharedFolder, spaceFolder?: string): Promise<Agent> {
 	const { selected } = project;
 	let primary = project.primary;
-	let selectedPrimary = project.current === primary;
+	let selectedPrimary = project.shared || project.current === primary;
 	// A submodule's primary checkout may itself live in a linked worktree.
 	// Follow only Git-recognized superprojects, leaving the task in its own repository.
 	const seen = new Set<string>();
-	while (!seen.has(primary)) {
+	while (!project.shared && !seen.has(primary)) {
 		seen.add(primary);
 		const parent = await git(primary, "rev-parse", "--show-superproject-working-tree");
 		if (!parent) break;
@@ -767,8 +813,32 @@ function checkoutBases(primary: string, current: string, entries: string[][]) {
 	return bases;
 }
 
-async function projectAt(folder: string): Promise<Project> {
-	const current = await git(folder, "rev-parse", "--show-toplevel");
+async function projectLocation(folder: string): Promise<string | SharedFolder> {
+	// Only Git's explicit "no repository" result permits edits outside a worktree.
+	const result = await exec("env", ["LC_ALL=C", "git", "rev-parse", "--show-toplevel"], { cwd: folder, timeout: 10000 });
+	if (result.code === 0) return result.stdout.replace(/\n$/, "");
+	const message = result.stderr.trim();
+	const outsideGit = message === "fatal: not a git repository (or any of the parent directories): .git"
+		|| message.startsWith("fatal: not a git repository (or any parent up to mount point ");
+	if (result.code !== 128 || !outsideGit) {
+		throw new Error(message || "Git could not inspect the project folder.");
+	}
+	// Git can also ignore a damaged .git directory in this folder or a parent.
+	const primary = await physicalPath(folder, "project folder") || "/";
+	for (let dir = primary; dir; dir = dir.slice(0, dir.lastIndexOf("/"))) {
+		const marker = dir + "/.git";
+		const check = await exec("test", ["-e", marker, "-o", "-L", marker], { cwd: folder, timeout: 5000 });
+		if (check.code !== 1) throw new Error("Cannot verify repository at " + dir + ". Check its .git entry.");
+	}
+	// Device, inode and birth time stay stable when another tab edits files.
+	const id = await exec("stat", ["--printf=%d:%i:%.9W", "."], { cwd: folder, timeout: 5000 });
+	if (id.code !== 0 || !id.stdout) throw new Error("Cannot identify the shared folder.");
+	return { shared: true, selected: folder, primary, identity: id.stdout };
+}
+
+async function projectAt(folder: string): Promise<Project | SharedFolder> {
+	const current = await projectLocation(folder);
+	if (typeof current !== "string") return current;
 	const { primary, common, entries, projectKey } = await repositoryAt(current);
 	const bases = checkoutBases(primary, current, entries);
 	if (!bases.length) throw new BaseChanged(bases, 0);

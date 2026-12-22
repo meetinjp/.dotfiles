@@ -84,7 +84,7 @@ async function fixture(t) {
 			if (command === "find") assert.ok(args[0].startsWith(home + "/"));
 			if (["mkdir", "rmdir"].includes(command)) assert.ok(args.at(-1).startsWith(home + "/"));
 			if (command === "mkdir" && !args.includes("-p") && state.onReserve) return state.onReserve(args.at(-1));
-			if (command === "env" && state.onAdd) return state.onAdd(cwd, args);
+			if (command === "env" && args[2] === "worktree" && state.onAdd) return state.onAdd(cwd, args);
 			if (command === "git") state.beforeGit?.(cwd, args);
 			const { status, stdout, stderr } = spawnSync(command, args, { cwd, env, encoding: "utf8", timeout });
 			return { code: status, stdout, stderr };
@@ -108,7 +108,7 @@ async function fixture(t) {
 			if (state.fail || name === "pane.focus") return;
 			if (name === "space.new") state.spaces.push({ folder: args.folder, id: "created", tabs: [] });
 			const space = state.spaces.find(s => s.id === (args.space ?? "created"));
-			addTab(space, state.exit ? "zsh" : args.argv[0], args.name ?? args.tab, state.cwd);
+			addTab(space, state.exit ? "zsh" : args.argv[0], args.name ?? args.tab, state.cwd ?? args.folder);
 		},
 		props: () => ({}), closeOverlay: () => { state.closed = true; }, openOverlay: null, hc: null,
 		checking: () => false, focused: () => state.focus ?? null, pickFolder: () => state.picked ?? null, theme: () => ({}),
@@ -287,12 +287,15 @@ test("Finish task closes the selected space and removes the merged local branch"
 
 test("failed discovery keeps its diagnostic and disables Start Task until a valid project loads", async t => {
 	const { view, repo, home, load, start, commands } = await fixture(t);
+	// A damaged repository must not fall back to shared edits, even in a subfolder.
+	mkdirSync(join(home, "broken/.git"), { recursive: true });
+	mkdirSync(join(home, "broken/notes"));
 	let job;
 	const cx = { notify() {}, spawn(fn) { job = fn(cx); return {}; } };
-	view.load(cx, home);
+	view.load(cx, join(home, "broken/notes"));
 	await job;
 	const message = view.error;
-	assert.ok(message);
+	assert.match(message, /\.git/);
 	assert.equal(view.buttonDisabled("start"), true);
 	assert.equal(view.buttonDisabled("choose"), false);
 	await start();
@@ -300,6 +303,146 @@ test("failed discovery keeps its diagnostic and disables Start Task until a vali
 	assert.equal(commands.length, 0);
 	await load(repo("editor"));
 	assert.equal(view.buttonDisabled("start"), false);
+});
+
+test("shared work folder launches Codex in a new tab with the original files", async t => {
+	const { view, home, state, load, start, commands, addTab } = await fixture(t);
+	const folder = join(home, "work/project notes");
+	mkdirSync(folder, { recursive: true });
+	writeFileSync(join(folder, "AGENTS.md"), "project rules");
+	const space = { id: "project", active: true, folder, tabs: [] };
+	state.spaces.push(space);
+	addTab(space, "zsh", "shell");
+	state.agentFolder = folder;
+	await load(folder, folder, state.panes[0].terminal);
+	assert.equal(view.project.shared, true);
+	assert.equal(view.agent, "codex");
+	assert.equal(view.buttonDisabled("start"), false);
+	await start();
+	assert.equal(state.closed, true, view.error);
+	assert.equal(commands.length, 1);
+	assert.equal(commands[0].command, "tab.new");
+	assert.equal(commands[0].space, space.id);
+	assert.equal(commands[0].folder, folder);
+	assert.equal(commands[0].argv[0], "codex");
+	assert.match(commands[0].task, /Fix login/);
+	assert.match(commands[0].task, /shared folder/);
+	assert.doesNotMatch(commands[0].task, /checkout/);
+	assert.deepEqual(readdirSync(folder), ["AGENTS.md"]);
+	assert.equal(existsSync(join(home, ".herdr")), false);
+});
+
+for (const inside of [false, true]) {
+	test("shared tasks after cd " + (inside ? "inside" : "outside") + " a symlinked project use the right space", async t => {
+		const { home, state, load, start, commands, addTab } = await fixture(t);
+		const root = join(home, "notes");
+		const folder = join(home, inside ? "notes/drafts" : "notes-other");
+		mkdirSync(root);
+		mkdirSync(folder);
+		const space = { id: "project", active: true, folder: join(home, "alias"), tabs: [] };
+		symlinkSync(root, space.folder);
+		state.spaces.push(space);
+		addTab(space, "zsh", "shell", folder);
+		state.agentFolder = folder;
+		await load(folder, space.folder, state.panes[0].terminal);
+		await start();
+		assert.equal(commands[0].command, inside ? "tab.new" : "space.new");
+		assert.equal(commands[0].space, inside ? space.id : undefined);
+		assert.equal(commands[0].folder, folder);
+	});
+}
+
+test("picking a shared folder by physical path reuses its symlinked local space", async t => {
+	const { home, state, load, start, commands, addTab } = await fixture(t);
+	state.picked = join(home, "project notes");
+	mkdirSync(state.picked);
+	const space = { id: "project", folder: join(home, "alias"), tabs: [] };
+	symlinkSync(state.picked, space.folder);
+	state.spaces.push(
+		{ id: "remote", machine: "remote", folder: state.picked, tabs: [] },
+		{ id: "other", folder: home, tabs: [] },
+		space,
+	);
+	addTab(space, "zsh", "shell");
+	await load();
+	await start();
+	assert.equal(commands[0].command, "tab.new");
+	assert.equal(commands[0].space, space.id);
+	assert.equal(commands[0].folder, state.picked);
+	assert.equal(space.tabs.length, 2);
+});
+
+test("a new shared space keeps the picked work symlink and defaults to Codex on later tasks", async t => {
+	const { home, state, load, start, commands } = await fixture(t);
+	const folder = join(home, "notes");
+	mkdirSync(folder);
+	mkdirSync(join(home, "work"));
+	state.picked = join(home, "work/notes");
+	symlinkSync(folder, state.picked);
+	await load();
+	await start();
+	assert.equal(commands[0].argv[0], "codex");
+	const space = state.spaces[0];
+	state.agentFolder = folder;
+	await load(folder, space.folder, state.panes[0].terminal);
+	await start();
+	assert.equal(commands[1].argv[0], "codex");
+	assert.equal(space.folder, state.picked);
+	assert.equal(commands[1].space, space.id);
+	assert.equal(commands[1].folder, folder);
+});
+
+test("replacing a shared folder at the same path requires reselection", async t => {
+	const { home, view, state, load, start, commands } = await fixture(t);
+	state.picked = join(home, "notes");
+	mkdirSync(state.picked);
+	await load();
+	renameSync(state.picked, state.picked + ".old");
+	mkdirSync(state.picked);
+	await start();
+	assert.match(view.error, /Project folder changed/);
+	assert.deepEqual(commands, []);
+	await load();
+	writeFileSync(join(state.picked, "new.md"), "ordinary edit");
+	await start();
+	assert.equal(commands[0].folder, state.picked);
+});
+
+test("a picked shared folder gets a local space and blank sessions have no initial prompt", async t => {
+	const { repo, view, home, state, load, start, commands } = await fixture(t);
+	await load(repo("work/editor"));
+	view.options.install = true;
+	view.input.value = () => "";
+	state.picked = join(home, "personal");
+	mkdirSync(state.picked);
+	state.spaces.push({ id: "remote", machine: "remote", folder: state.picked, tabs: [] });
+	await load();
+	assert.equal(view.agent, "claude");
+	await start();
+	assert.equal(state.closed, true, view.error);
+	assert.deepEqual(commands, [{ command: "space.new", machine: "", folder: state.picked, argv: ["claude"] }]);
+});
+
+test("shared folder rechecks the terminal and refuses a newly initialized repository", async t => {
+	const { repo, view, home, state, load, start, commands } = await fixture(t);
+	const folder = join(home, "notes");
+	mkdirSync(folder);
+	state.terminals.push({ address: "t1", state: "live", foreground: { pid: 4321 } });
+	state.liveFolder = folder;
+	await load(folder, folder, "t1");
+	state.liveFolder = home;
+	await start();
+	assert.match(view.error, /Terminal directory changed/);
+	state.liveFolder = folder;
+	repo("notes");
+	await start();
+	assert.match(view.error, /Project folder changed/);
+	assert.deepEqual(commands, []);
+	await load(folder);
+	assert.equal(view.project.current, folder);
+	await start();
+	assert.equal(state.closed, true, view.error);
+	assert.notEqual(commands[0].folder, folder);
 });
 
 test("remote focus never auto-selects a matching local folder", async t => {
