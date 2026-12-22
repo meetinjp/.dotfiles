@@ -83,6 +83,17 @@ Existing colors stay assigned. The sidebar gives new spaces a least-used color.
    requests go to the agent even when the description is blank. Trello access
    requires the selected agent's MCP connection.
 
+### Trello
+
+Right-click a local project space and choose **Enable Trello**. Herdr saves
+this preference locally. It starts off for each project and applies to all
+its Git worktrees. Choose **Disable Trello** in the same menu to hide it.
+
+**Create Trello card** appears as soon as New Task loads an enabled project.
+Type a description to activate the button. Select it for each task where you
+want the agent to check for duplicates and create a card if needed.
+Pasting a card URL by itself works in any project and disables creation.
+
 ### Shared folders
 
 Outside a Git repository, **New Task** shows **Shared folder**. The agent

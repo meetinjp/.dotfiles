@@ -1,0 +1,30 @@
+--- a/menus.js
++++ b/menus.js
+@@ -92,4 +92,11 @@
+           this.git = common.stdout === gitDir.stdout ? "main" : "linked";
+           cx.notify();
++        }
++        if (!on && this.git !== "linked") {
++          const root = this.git ? common : await exec("pwd", ["-P"], { cwd });
++          if (root.code === 0) {
++            this.trelloKey = "new-task.trello:" + root.stdout.replace(/\n$/, "");
++            cx.notify();
++          }
+         }
+       } catch {}
+@@ -160,4 +167,15 @@
+   render(t) {
+     const menu = this.options.menu === "space" ? this.spaceItems() : this.machines();
++    if (this.trelloKey) {
++      const enabled = shared(this.trelloKey) === true;
++      // Keep Color and Close last.
++      menu.splice(-2, 0, {
++        label: enabled ? "Disable Trello" : "Enable Trello", icon: "panel-left",
++        action: () => {
++          setShared(this.trelloKey, !enabled);
++          closeOverlay(props().overlay);
++        },
++      });
++    }
+     const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;
+     return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)

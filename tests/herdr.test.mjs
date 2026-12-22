@@ -58,6 +58,7 @@ async function fixture(t) {
 	}
 	const host = {
 		home: () => home, appHome: () => home,
+		shared: key => state.preferences?.[key],
 		readTextFile: async path => {
 			if (path === "/proc/4321/stat") return state.shellStat ?? "4321 (bash) S 100 4321 100 34815 4321 0";
 			if (path === "/proc/1234/stat") {
@@ -544,12 +545,93 @@ test("base labels preserve suffixes and distinguish matching abbreviated names",
 	}
 });
 
+test("Trello is opt-in per repository, including linked worktrees and project switches", async t => {
+	const { view, state, home, git, repo, load, commands, start } = await fixture(t);
+	const project = repo("editor");
+	const linked = join(home, "linked");
+	git(project, "worktree", "add", "-q", "-b", "feature", linked);
+	await load(project);
+	assert.equal(view.trelloEnabled(), false);
+	const key = "new-task.trello:" + join(project, ".git");
+	state.preferences = { [key]: true };
+	assert.equal(view.trelloEnabled(), true);
+	await load(linked);
+	assert.equal(view.trelloEnabled(), true);
+	for (const text of ["", "  ", "https://trello.com/c/abc123"]) {
+		view.input.value = () => text;
+		assert.equal(view.buttonDisabled("create"), true);
+	}
+	view.input.value = () => "Fix login";
+	assert.equal(view.buttonDisabled("create"), false);
+	view.options.create = true;
+	await load(repo("other"));
+	assert.equal(view.trelloEnabled(), false);
+	assert.equal(view.options.create, undefined);
+	await load(project);
+	view.options.create = true;
+	state.preferences[key] = false;
+	await start();
+	assert.doesNotMatch(commands[0].task, /Check Trello/);
+	assert.match(commands[0].task, /Do not write to Trello/);
+});
+
+test("shared projects use their physical folder for Trello and keep the setting after cd inside", async t => {
+	const { view, state, home, load, start, commands, addTab } = await fixture(t);
+	const folder = join(home, "notes");
+	const alias = join(home, "alias");
+	mkdirSync(join(folder, "drafts"), { recursive: true });
+	symlinkSync(folder, alias);
+	state.preferences = { ["new-task.trello:" + folder]: true };
+	const space = { id: "notes", folder: alias, tabs: [] };
+	state.spaces.push(space);
+	addTab(space, "zsh", "shell");
+	state.agentFolder = home;
+	await load(home, alias, state.panes[0].terminal);
+	assert.equal(view.trelloEnabled(), false);
+	state.agentFolder = join(folder, "drafts");
+	await load(state.agentFolder, alias, state.panes[0].terminal);
+	assert.equal(view.trelloEnabled(), true);
+	view.options.create = true;
+	state.spaces.push({ id: "drafts", folder: state.agentFolder, tabs: [] });
+	await start();
+	assert.match(view.error, /Trello project changed/);
+	assert.deepEqual(commands, []);
+	await load(alias);
+	assert.equal(view.trelloEnabled(), true);
+	view.options.create = true;
+	await start();
+	assert.match(commands[0].task, /Check Trello/);
+});
+
+for (const enabled of [false, true]) {
+	test("cd into an open shared project uses its own Trello setting, enabled=" + enabled, async t => {
+		const { view, state, home, load, start, commands, addTab } = await fixture(t);
+		const parent = { id: "notes", folder: join(home, "notes"), tabs: [] };
+		const child = join(parent.folder, "drafts");
+		mkdirSync(child, { recursive: true });
+		const alias = join(home, "alias");
+		symlinkSync(child, alias);
+		state.spaces.push(parent, { id: "drafts", folder: enabled ? alias : child, tabs: [] });
+		state.preferences = { ["new-task.trello:" + parent.folder]: !enabled, ["new-task.trello:" + child]: enabled };
+		addTab(parent, "zsh", "shell", child);
+		state.agentFolder = child;
+		await load(child, parent.folder, state.panes[0].terminal);
+		assert.equal(view.trelloEnabled(), enabled);
+		view.options.create = true;
+		await start();
+		assert.equal(commands[0].space, "drafts");
+		assert.equal(commands[0].task.includes("Check Trello"), enabled);
+	});
+}
+
 test("task text, blank sessions, Trello URLs and opt-in instructions", async t => {
 	const { api } = await fixture(t);
 	assert.equal(api.branchName("Fix BŁĄD", "id"), "fix/blad");
 	assert.equal(api.branchName("Add sidebar", "id"), "feat/sidebar");
 	assert.equal(api.branchName("", "id"), "task/id");
 	assert.equal(api.promptFor("", {}), "");
+	assert.equal(api.promptFor("", { create: true }), "");
+	assert.match(api.promptFor("", { create: true, install: true }), /Do not write to Trello/);
 	const url = "https://trello.com/c/abc123/12-Fix-Login?ref=mail";
 	assert.equal(api.branchName(url), "task/fix-login-abc123");
 	assert.equal(api.branchName("https://trello.com/c/abc123"), "task/abc123");

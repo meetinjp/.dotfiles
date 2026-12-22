@@ -1,7 +1,7 @@
 // Generated as main.js by scripts/herdr/build.sh. Edit scripts/herdr/main.ts.
 import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
-import { appHome, checking, closeOverlay, exec, focused, home, knownAgents, notify, panes, pickFolder, props, readTextFile, run, spaces, terminals, theme, } from "herdr";
+import { appHome, checking, closeOverlay, exec, focused, home, knownAgents, notify, panes, pickFolder, props, readTextFile, run, shared, spaces, terminals, theme, } from "herdr";
 // A retry could create another branch or attach an agent to someone else's checkout.
 class CheckoutNeedsReview extends Error {
 }
@@ -103,6 +103,7 @@ export default class NewTask extends View {
     options = {};
     agent = "claude";
     project = null;
+    trelloRoot = "";
     sourceTerminal;
     error = "";
     base = 0;
@@ -113,7 +114,7 @@ export default class NewTask extends View {
     review;
     init(_props, cx) {
         this.handle = cx.focus_handle();
-        this.input = InputState.new({ placeholder: "Describe the task or paste a Trello card URL" });
+        this.input = InputState.new({ placeholder: "Describe the task" });
         this.input.on("change", (_, cx) => {
             if (!this.input.value().trim() || card(this.input.value()))
                 this.options.create = false;
@@ -162,6 +163,7 @@ export default class NewTask extends View {
                 this.options = {};
                 const project = await projectAt(path);
                 this.agent = await defaultAgent(project, spaceFolder);
+                this.trelloRoot = project.shared ? (await this.sharedTarget(project)).root : project.common;
                 this.project = project;
                 this.error = "";
             }
@@ -195,7 +197,7 @@ export default class NewTask extends View {
         await this.checkTerminal(project.selected);
         return checkout(fresh, selected, branchName(text, this.fallback), folder => { this.creating = folder; });
     }
-    async openShared({ selected, primary, identity }, agent, task) {
+    async sharedTarget({ selected, primary, identity }, recheck = false) {
         // Resolve aliases in one call only when no local space matches by name.
         const folders = spaces().filter(s => !s.machine && s.folder).map(s => s.folder);
         const roots = new Map();
@@ -206,19 +208,32 @@ export default class NewTask extends View {
                 throw new Error("Cannot resolve project folders.");
             folders.forEach((folder, i) => roots.set(folder, paths[i]));
         }
-        const location = await projectLocation(selected);
-        if (typeof location === "string" || location.primary !== primary || location.identity !== identity) {
-            throw new Error("Project folder changed. Choose the folder again.");
+        if (recheck) {
+            const location = await projectLocation(selected);
+            if (typeof location === "string" || location.primary !== primary || location.identity !== identity) {
+                throw new Error("Project folder changed. Choose the folder again.");
+            }
+            await this.checkTerminal(selected);
         }
-        await this.checkTerminal(selected);
         // Prefer the folder's own space. After cd, only reuse a source space containing it.
         const local = spaces().filter(s => !s.machine);
+        const exact = local.find(s => s.folder === selected || s.folder === primary)
+            ?? local.find(s => roots.get(s.folder) === primary);
+        if (exact || !this.sourceTerminal)
+            return { target: exact, root: primary };
         const sourceTab = panes().find(p => p.terminal === this.sourceTerminal)?.tab;
         const source = local.find(s => s.tabs.some(tab => tab.id === sourceTab));
         const root = source && roots.get(source.folder);
-        const target = local.find(s => s.folder === selected || s.folder === primary)
-            ?? local.find(s => roots.get(s.folder) === primary)
-            ?? (root && inCheckout(primary, root) ? source : undefined);
+        if (root && inCheckout(primary, root))
+            return { target: source, root };
+        return { target: undefined, root: primary };
+    }
+    async openShared(project, agent, task) {
+        const { selected, primary } = project;
+        const { target, root } = await this.sharedTarget(project, true);
+        if (this.options.create && root !== this.trelloRoot) {
+            throw new Error("Trello project changed. Reopen New Task.");
+        }
         const launch = { argv: agent.run, ...(task ? { task } : {}) };
         if (target)
             run("tab.new", { ...launch, space: target.id, folder: primary });
@@ -231,7 +246,7 @@ export default class NewTask extends View {
         if (!project || this.buttonDisabled("start"))
             return;
         const text = this.input.value().trim();
-        const task = promptFor(text, this.options, project.shared);
+        const task = promptFor(text, { ...this.options, create: this.options.create && this.trelloEnabled() }, project.shared);
         this.starting = true;
         this.input.blur();
         this.handle.focus();
@@ -285,7 +300,12 @@ export default class NewTask extends View {
             }
         });
     }
+    trelloEnabled() {
+        return !!this.project && shared("new-task.trello:" + this.trelloRoot) === true;
+    }
     buttonDisabled(id) {
+        if (id === "create" && (!this.input.value().trim() || card(this.input.value())))
+            return true;
         return this.starting || (!!this.discovery && id !== "cancel") || (id === "start" && (!this.project || !!this.review));
     }
     button(t, id, label, action, selected = false) {
@@ -318,7 +338,8 @@ export default class NewTask extends View {
         const labels = baseLabels(bases);
         const label = this.starting ? "Working…" : this.discovery ? "Loading…"
             : pending?.launchTab ? "Check again" : pending?.warning ? "Launch anyway" : pending ? "Retry launch" : "Start Task";
-        const { hint, preview } = taskLabels(text, this.options, project?.shared);
+        const trello = this.trelloEnabled();
+        const { hint, preview } = taskLabels(text, this.options, project?.shared, trello);
         const dialog = v_flex().id("new-task").w_full().p(20).gap(14).bg(t.popover).text_color(t.foreground)
             .text_size(13).track_focus(this.handle).on_key_down((e, cx) => {
             if (e.key === "escape") {
@@ -361,7 +382,7 @@ export default class NewTask extends View {
             .child(note("Committed files only · " + (bases[this.base]?.sha.slice(0, 8) ?? "—"))))
             .child(note("Optional requests for the agent"))
             .child(row().child(this.toggle(t, "install", "Install dependencies")).child(this.toggle(t, "server", "Start dev server"))
-            .when(!card(text) && !!text, row => row.child(this.toggle(t, "create", "Create Trello card")))))
+            .when(trello, row => row.child(this.toggle(t, "create", "Create Trello card")))))
             .when(!!this.error, el => el.child(div().text_size(12).text_color(t.blocked).child(this.error)))
             .when(!!pending?.launchTab && !this.starting, el => el
             .child(note("Startup may be delayed. Resend only if you confirmed the previous launch failed.")))
@@ -605,6 +626,7 @@ function branchName(text, fallback) {
 }
 function promptFor(text, options, shared = false) {
     const link = card(text);
+    const create = options.create && text.trim() && !link;
     const parts = [];
     if (link)
         parts.push("Read this Trello card through MCP and implement it. If inaccessible, stop and ask. " + text);
@@ -614,22 +636,22 @@ function promptFor(text, options, shared = false) {
         parts.push("Install project dependencies following the " + (shared ? "project" : "repository") + " instructions, keeping lockfiles unchanged.");
     if (options.server)
         parts.push("Start the development server on available ports without stopping other tasks.");
-    if (options.create && !link)
+    if (create)
         parts.push("Check Trello for an existing task first. If none matches, create one following project rules.");
     if (!parts.some(Boolean))
         return "";
-    if (link || !options.create)
+    if (!create)
         parts.push("Do not write to Trello.");
     parts.push((shared ? "Work in this shared folder only. Preserve unrelated edits. Do not initialize Git."
         : "Work in this checkout only.") + " Verify your changes. No commits, pushes or PRs without approval.");
     return parts.filter(Boolean).join("\n");
 }
-function taskLabels(text, options, shared = false) {
+function taskLabels(text, options, shared = false, trello = false) {
     if (text)
         return { hint: shared ? "New tab in the shared folder" : "One new worktree and space", preview: text };
     if (promptFor(text, options))
         return { hint: "Agent will receive the selected requests", preview: "Selected requests only" };
-    return { hint: "Leave blank for an interactive session", preview: "Interactive session" };
+    return { hint: trello ? "Paste a Trello card URL or leave blank for chat" : "Leave blank for an interactive session", preview: "Interactive session" };
 }
 async function git(cwd, ...args) {
     const result = await exec("git", args, { cwd, timeout: 10000 });

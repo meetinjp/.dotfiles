@@ -93,7 +93,7 @@ def project_sidebar():
 
     app('check', CONFIG / 'mods/finish-task')
     patched_mod('sheet-side', 'project-side', 'project-side.patch', 'finish-menu.patch',
-                'space-colors.patch', 'project-groups.patch')
+                'space-colors.patch', 'project-groups.patch', 'trello-menu.patch')
     if content['mod'] != 'project-side':
         content['mod'] = 'project-side'
         replace_json(path, original, layout)
